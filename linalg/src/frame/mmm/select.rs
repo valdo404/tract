@@ -254,6 +254,9 @@ impl MmmDispatch {
         match accumulator {
             DatumType::F32 if self.isa.has(Isa::X86_64Fma) => Some(StoreAxis::M),
             DatumType::I32 if self.isa.has(Isa::X86_64AmxInt8) => Some(StoreAxis::N),
+            DatumType::F32 if self.isa.has(Isa::Aarch64Sme) => None,
+            DatumType::F32 if self.isa.has(Isa::Aarch64AppleAmx) => Some(StoreAxis::N),
+            DatumType::F32 if self.isa.has(Isa::Aarch64) => Some(StoreAxis::M),
             _ => None,
         }
     }
