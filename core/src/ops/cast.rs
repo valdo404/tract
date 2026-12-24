@@ -123,7 +123,7 @@ impl EvalOp for Cast {
         let input = args_1!(inputs);
         if input.datum_type() == self.to {
             Ok(tvec!(input))
-        } else if let Some(output) = par_half_cast(&input, self.to)? {
+        } else if let Some(output) = par_float_cast(&input, self.to)? {
             Ok(tvec!(output.into_tvalue()))
         } else if input.datum_type() == TDim::datum_type() {
             let mut tmp = Tensor::zero_dt(i64::datum_type(), input.shape())?;
@@ -142,10 +142,21 @@ impl EvalOp for Cast {
     }
 }
 
-/// An f16 to f32 or f32 to f16 cast, converted across the executor's threads; `None` for any
-/// other pair of types.
-pub(crate) fn par_half_cast(input: &Tensor, to: DatumType) -> TractResult<Option<Tensor>> {
+/// An f16 to f32, f32 to f16 or i32 to f32 cast, converted across the executor's threads; `None`
+/// for any other pair of types.
+pub(crate) fn par_float_cast(input: &Tensor, to: DatumType) -> TractResult<Option<Tensor>> {
     let from = input.datum_type();
+    if (from, to) == (DatumType::I32, DatumType::F32) {
+        let Ok(src) = input.try_as_plain_ram() else { return Ok(None) };
+        let src = src.as_slice::<i32>()?;
+        let mut output = unsafe { Tensor::uninitialized::<f32>(input.shape())? };
+        let mut dst = output.try_as_plain_ram_mut()?;
+        par_chunks_mut(dst.as_slice_mut::<f32>()?, 1, src.len(), |first, chunk| {
+            chunk.iter_mut().zip(&src[first..]).for_each(|(y, x)| *y = *x as f32);
+            Ok(())
+        })?;
+        return Ok(Some(output));
+    }
     if !matches!((from, to), (DatumType::F16, DatumType::F32) | (DatumType::F32, DatumType::F16)) {
         return Ok(None);
     }
