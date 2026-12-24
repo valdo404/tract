@@ -334,6 +334,26 @@ impl Softmax {
 
 /// The f32 row kernels, built once per evaluation: a softmax over many short rows would
 /// otherwise build them again for every row.
+/// The softmax of f32 rows, for an op that holds them in a buffer of its own.
+pub(crate) struct SoftmaxRowsF32(F32Kernels);
+
+impl SoftmaxRowsF32 {
+    pub(crate) fn new() -> TractResult<SoftmaxRowsF32> {
+        Ok(SoftmaxRowsF32(F32Kernels::new()?))
+    }
+
+    pub(crate) fn run(&self, rows: &mut [f32], row_len: usize) -> TractResult<()> {
+        if row_len.is_multiple_of(4)
+            && let Some(rows_kernel) = tract_linalg::routines::softmax_rows_f32()
+        {
+            rows_kernel(rows, row_len);
+            return Ok(());
+        }
+        rows.chunks_mut(row_len)
+            .try_for_each(|row| softmax_inner_slice_f32(row, SoftmaxKind::Softmax, &self.0))
+    }
+}
+
 struct F32Kernels {
     max: Box<dyn tract_linalg::reduce::Reduce<f32>>,
     exp_sum: Box<dyn tract_linalg::reduce::MapReduce<f32, f32>>,

@@ -1,3 +1,4 @@
+pub mod attention;
 pub mod de_block_quant;
 pub mod optimized;
 pub mod pack;

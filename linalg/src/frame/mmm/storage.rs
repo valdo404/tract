@@ -170,7 +170,12 @@ impl OutputStoreSpec {
     /// `tensor` alive and otherwise untouched while the store is in use.
     #[inline]
     pub unsafe fn wrap(&self, tensor: &mut TensorViewMut) -> OutputStore {
-        let ptr = unsafe { tensor.as_ptr_mut_unchecked::<u8>() };
+        unsafe { self.wrap_at(tensor, 0) }
+    }
+
+    /// As [`Self::wrap`], `offset_bytes` into the tensor.
+    pub unsafe fn wrap_at(&self, tensor: &mut TensorViewMut, offset_bytes: usize) -> OutputStore {
+        let ptr = unsafe { tensor.as_ptr_mut_unchecked::<u8>().add(offset_bytes) };
         self.store(ptr, tensor.strides(), tensor.datum_type(), tensor.len())
     }
 

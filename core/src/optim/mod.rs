@@ -69,6 +69,27 @@ impl TypedPass for MergeConsecutiveSameRoleAxes {
     }
 }
 
+#[derive(Clone, Debug, Default)]
+struct FuseAttention;
+
+impl TypedPass for FuseAttention {
+    fn reset(&mut self) -> TractResult<()> {
+        Ok(())
+    }
+    fn next(
+        &mut self,
+        _session: &mut OptimizerSession,
+        _model: &TypedModel,
+    ) -> TractResult<Option<TypedModelPatch>> {
+        Ok(None)
+    }
+    fn run_direct(&mut self, model: &mut TypedModel) -> TractResult<bool> {
+        let before = model.nodes.len();
+        crate::ops::matmul::attention::fuse_attentions(model)?;
+        Ok(model.nodes.len() != before)
+    }
+}
+
 dyn_clone::clone_trait_object!(TypedPass);
 
 #[derive(Debug)]
@@ -119,6 +140,7 @@ impl Optimizer {
     pub fn codegen() -> Optimizer {
         Optimizer::passes(vec![
             Box::new(PropConst::reading_lazy()),
+            Box::<FuseAttention>::default(),
             Box::<MergeConsecutiveSameRoleAxes>::default(),
             Box::new(OpOptim(
                 "codegen",
