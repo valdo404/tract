@@ -2,8 +2,8 @@
 
 use std::arch::x86_64::*;
 
-/// Narrower panels cost less as 4x4 tiles than as a 16x16 transpose with most rows empty.
-const MIN_WIDTH: usize = 6;
+/// Narrower panels are left to the portable loop.
+const MIN_WIDTH: usize = 4;
 
 /// Transpose one panel of 32-bit items: item `(x, k)`, at `src + x * src_stride + k`, goes to
 /// `dst + k * r + x`, for `x < width <= r` and `k < k_len`. Nothing else is read or written.
@@ -21,11 +21,98 @@ pub unsafe fn transpose_panel_32(
     k_len: usize,
     width: usize,
 ) -> bool {
-    if width < MIN_WIDTH || !crate::isa::native().has(crate::isa::Isa::X86_64Avx512f) {
+    let isa = crate::isa::native();
+    if width < MIN_WIDTH || !isa.has(crate::isa::Isa::X86_64Avx2) {
         return false;
     }
-    unsafe { transpose_panel_32_avx512(src, src_stride, dst, r, k_len, width) }
+    if width > 8 && isa.has(crate::isa::Isa::X86_64Avx512f) {
+        unsafe { transpose_panel_32_avx512(src, src_stride, dst, r, k_len, width) }
+    } else {
+        unsafe { transpose_panel_32_avx2(src, src_stride, dst, r, k_len, width) }
+    }
     true
+}
+
+#[target_feature(enable = "avx2")]
+unsafe fn transpose_panel_32_avx2(
+    src: *const f32,
+    src_stride: isize,
+    dst: *mut f32,
+    r: usize,
+    k_len: usize,
+    width: usize,
+) {
+    for k in (0..k_len).step_by(8) {
+        let ks = (k_len - k).min(8);
+        for x in (0..width).step_by(8) {
+            // In a panel filled over its whole width, a vector running past its row lands on
+            // rows written later, unless it runs past the panel.
+            let spill = width == r && k * r + x + (ks - 1) * r + 8 <= k_len * r;
+            let rows = (width - x).min(8);
+            unsafe {
+                transpose_8x8_avx2(
+                    src.offset(x as isize * src_stride).add(k),
+                    src_stride,
+                    dst.add(k * r + x),
+                    r,
+                    ks,
+                    rows,
+                    if spill && width < 8 { 8 } else { rows },
+                )
+            }
+        }
+    }
+}
+
+/// Transpose `rows` rows of `cols` items, both 8 at most, into `cols` rows of `rows` items, each
+/// written as `written` items, `rows` at least.
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn transpose_8x8_avx2(
+    src: *const f32,
+    src_stride: isize,
+    dst: *mut f32,
+    dst_stride: usize,
+    cols: usize,
+    rows: usize,
+    written: usize,
+) {
+    let mask = |len: usize| {
+        let lanes = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
+        _mm256_cmpgt_epi32(_mm256_set1_epi32(len as i32), lanes)
+    };
+    let mut v = [_mm256_setzero_ps(); 8];
+    for (i, v) in v.iter_mut().enumerate().take(rows) {
+        let row = unsafe { src.offset(i as isize * src_stride) };
+        *v = if cols == 8 {
+            unsafe { _mm256_loadu_ps(row) }
+        } else {
+            unsafe { _mm256_maskload_ps(row, mask(cols)) }
+        };
+    }
+    let mut t = v;
+    for i in (0..8).step_by(2) {
+        t[i] = _mm256_unpacklo_ps(v[i], v[i + 1]);
+        t[i + 1] = _mm256_unpackhi_ps(v[i], v[i + 1]);
+    }
+    for i in (0..8).step_by(4) {
+        v[i] = _mm256_shuffle_ps::<0x44>(t[i], t[i + 2]);
+        v[i + 1] = _mm256_shuffle_ps::<0xee>(t[i], t[i + 2]);
+        v[i + 2] = _mm256_shuffle_ps::<0x44>(t[i + 1], t[i + 3]);
+        v[i + 3] = _mm256_shuffle_ps::<0xee>(t[i + 1], t[i + 3]);
+    }
+    for i in 0..4 {
+        t[i] = _mm256_permute2f128_ps::<0x20>(v[i], v[i + 4]);
+        t[i + 4] = _mm256_permute2f128_ps::<0x31>(v[i], v[i + 4]);
+    }
+    for (j, t) in t.iter().enumerate().take(cols) {
+        let row = unsafe { dst.add(j * dst_stride) };
+        if written == 8 {
+            unsafe { _mm256_storeu_ps(row, *t) }
+        } else {
+            unsafe { _mm256_maskstore_ps(row, mask(written), *t) }
+        }
+    }
 }
 
 #[target_feature(enable = "avx512f")]
@@ -103,33 +190,41 @@ unsafe fn transpose_16x16_avx512(
 mod tests {
     use super::*;
 
-    #[test]
-    fn transposes_every_width_and_length_and_nothing_else() {
-        for r in [6, 12, 16, 32, 40, 80] {
-            for width in [1, 5, 6, 7, 12, 15, 16, 17, 33, 80].into_iter().filter(|w| *w <= r) {
-                for k_len in [1, 3, 15, 16, 17, 40] {
+    type Transpose = unsafe fn(*const f32, isize, *mut f32, usize, usize, usize);
+
+    fn check(transpose: Transpose) {
+        for r in [4, 5, 6, 8, 12, 16, 32, 40, 80] {
+            for width in [1, 4, 5, 6, 7, 8, 12, 15, 16, 17, 33, 80].into_iter().filter(|w| *w <= r)
+            {
+                for k_len in [1, 2, 3, 7, 8, 9, 15, 16, 17, 40] {
                     let stride = k_len + 3;
                     let src: Vec<f32> = (0..stride * width).map(|i| i as f32).collect();
-                    let mut dst = vec![-1f32; r * k_len];
-                    let done = unsafe {
-                        transpose_panel_32(
-                            src.as_ptr(),
-                            stride as isize,
-                            dst.as_mut_ptr(),
-                            r,
-                            k_len,
-                            width,
-                        )
+                    let mut dst = vec![-1f32; r * k_len + 16];
+                    unsafe {
+                        transpose(src.as_ptr(), stride as isize, dst.as_mut_ptr(), r, k_len, width)
                     };
-                    for k in 0..k_len {
-                        for x in 0..r {
-                            let moved = done && x < width;
-                            let expected = if moved { src[x * stride + k] } else { -1.0 };
-                            assert_eq!(dst[k * r + x], expected, "r{r} w{width} k{k_len}: {k},{x}");
-                        }
+                    for (i, found) in dst.iter().enumerate() {
+                        let (k, x) = (i / r, i % r);
+                        let moved = k < k_len && x < width;
+                        let expected = if moved { src[x * stride + k] } else { -1.0 };
+                        assert_eq!(*found, expected, "r{r} w{width} k{k_len}: {k},{x}");
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn avx2_transposes_the_panel_and_nothing_else() {
+        if crate::isa::native().has(crate::isa::Isa::X86_64Avx2) {
+            check(|a, b, c, d, e, f| unsafe { transpose_panel_32_avx2(a, b, c, d, e, f) });
+        }
+    }
+
+    #[test]
+    fn avx512_transposes_the_panel_and_nothing_else() {
+        if crate::isa::native().has(crate::isa::Isa::X86_64Avx512f) {
+            check(|a, b, c, d, e, f| unsafe { transpose_panel_32_avx512(a, b, c, d, e, f) });
         }
     }
 }
