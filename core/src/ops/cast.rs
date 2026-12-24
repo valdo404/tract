@@ -3,6 +3,7 @@ use crate::ops::array::MultiBroadcastTo;
 use tract_linalg::half_slice::f16_to_f32;
 use tract_linalg::half_slice::f32_to_f16;
 use tract_linalg::multithread::par_chunks_mut;
+use tract_linalg::vectorized;
 
 pub fn cast(to: DatumType) -> Cast {
     Cast { to }
@@ -122,8 +123,15 @@ impl EvalOp for Cast {
     fn eval(&self, ctx: &EvalContext, inputs: TVec<TValue>) -> TractResult<TVec<TValue>> {
         let input = args_1!(inputs);
         if input.datum_type() == self.to {
-            Ok(tvec!(input))
-        } else if let Some(output) = par_half_cast(&input, self.to)? {
+            return Ok(tvec!(input));
+        }
+        if (input.datum_type(), self.to) == (DatumType::I32, DatumType::F32)
+            && input.is_exclusive()
+            && input.is_plain_ram()
+        {
+            return Ok(tvec!(i32_to_f32_in_place(input.into_tensor())?.into_tvalue()));
+        }
+        if let Some(output) = par_float_cast(&input, self.to)? {
             Ok(tvec!(output.into_tvalue()))
         } else if input.datum_type() == TDim::datum_type() {
             let mut tmp = Tensor::zero_dt(i64::datum_type(), input.shape())?;
@@ -142,10 +150,34 @@ impl EvalOp for Cast {
     }
 }
 
-/// An f16 to f32 or f32 to f16 cast, converted across the executor's threads; `None` for any
-/// other pair of types.
-pub(crate) fn par_half_cast(input: &Tensor, to: DatumType) -> TractResult<Option<Tensor>> {
+/// Casts to f32 over the i32 items, sparing a second buffer of the same size.
+fn i32_to_f32_in_place(mut tensor: Tensor) -> TractResult<Tensor> {
+    let len = tensor.len();
+    par_chunks_mut(tensor.try_as_plain_ram_mut()?.as_slice_mut::<i32>()?, 1, len, |_, chunk| {
+        vectorized(|| chunk.iter_mut().for_each(|x| *x = (*x as f32).to_bits() as i32));
+        Ok(())
+    })?;
+    unsafe { tensor.set_datum_type(DatumType::F32) };
+    Ok(tensor)
+}
+
+/// An f16 to f32, f32 to f16 or i32 to f32 cast, converted across the executor's threads; `None`
+/// for any other pair of types.
+pub(crate) fn par_float_cast(input: &Tensor, to: DatumType) -> TractResult<Option<Tensor>> {
     let from = input.datum_type();
+    if (from, to) == (DatumType::I32, DatumType::F32) {
+        let Ok(src) = input.try_as_plain_ram() else { return Ok(None) };
+        let src = src.as_slice::<i32>()?;
+        let mut output = unsafe { Tensor::uninitialized::<f32>(input.shape())? };
+        let mut dst = output.try_as_plain_ram_mut()?;
+        par_chunks_mut(dst.as_slice_mut::<f32>()?, 1, src.len(), |first, chunk| {
+            vectorized(|| {
+                chunk.iter_mut().zip(&src[first..]).for_each(|(y, x)| *y = *x as f32);
+            });
+            Ok(())
+        })?;
+        return Ok(Some(output));
+    }
     if !matches!((from, to), (DatumType::F16, DatumType::F32) | (DatumType::F32, DatumType::F16)) {
         return Ok(None);
     }
@@ -269,4 +301,24 @@ impl TypedOp for Cast {
     }
 
     as_op!();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn i32_to_f32_is_the_same_in_place_and_shared() -> TractResult<()> {
+        let items = (-2000..2000).map(|i| i * 1_048_573).chain([i32::MIN, i32::MAX]);
+        let tensor = tensor1(&items.collect::<Vec<_>>());
+        let expected = tensor.cast_to::<f32>()?.into_owned();
+        let shared = tensor.clone().into_arc_tensor();
+        let ctx = EvalContext::out_of_plan();
+        for input in [tensor.into_tvalue(), shared.clone().into_tvalue()] {
+            let found = cast(DatumType::F32).eval(&ctx, tvec!(input))?;
+            assert_eq!(*found[0], expected);
+        }
+        assert_eq!(shared.datum_type(), DatumType::I32);
+        Ok(())
+    }
 }
