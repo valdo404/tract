@@ -2,7 +2,7 @@ use crate::internal::Axis;
 use crate::internal::*;
 use crate::ops::binary::TypedBinOp;
 use crate::ops::cast::cast;
-use crate::ops::cast::par_half_cast;
+use crate::ops::cast::par_float_cast;
 use crate::ops::change_axes::wire_with_rank_broadcast;
 use crate::ops::element_wise::ElementWiseOp;
 use crate::ops::math::{Mul, Square, div, square};
@@ -346,7 +346,7 @@ impl Reducer {
         {
             return mean_f16_rows(input, leading);
         }
-        let wide = par_half_cast(input, f32::datum_type())?;
+        let wide = par_float_cast(input, f32::datum_type())?;
         let input = match &wide {
             Some(wide) => Cow::Borrowed(wide),
             None => input.cast_to::<f32>()?,
