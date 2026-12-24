@@ -1,0 +1,5 @@
+[submodule "reference/onnxruntime"]
+	path = reference/onnxruntime
+	url = https://github.com/microsoft/onnxruntime
+	shallow = true
+	branch = v1.32.0
