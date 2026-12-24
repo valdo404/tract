@@ -868,12 +868,12 @@ fn matmat_gate_macs(m: usize, n: usize, k: usize) -> usize {
 /// bounds let it amortise per-worker setup (e.g.
 /// `ScratchSpaceImpl::run_in_tls_scope`) over all the tiles in the chunk; the
 /// concurrency lets it size shared-cache blocking against the share it actually
-/// gets. The closure is invoked exactly once per rayon work item, and once in
+/// gets. The closure is invoked exactly once per chunk, and once in
 /// total with a concurrency of 1 on the below-threshold path.
 ///
 /// `pool`:
-///   * `Some(p)` with `p.current_num_threads() > 1` → scoped via `p.install`
-///     (native, custom pool path).
+///   * `Some(p)` with `p.current_num_threads() > 1` → shared between the calling
+///     thread and all threads of `p` but one (native, custom pool path).
 ///   * `Some(p)` with a single-thread pool → the whole grid runs as one chunk
 ///     on the calling thread, so a one-thread executor is genuinely serial.
 ///   * `None` → dispatched via `into_par_iter` directly, which uses rayon's
@@ -882,7 +882,7 @@ fn matmat_gate_macs(m: usize, n: usize, k: usize) -> usize {
 #[cfg(feature = "multithread-mm")]
 #[allow(clippy::too_many_arguments)]
 unsafe fn chunked_dispatch_rayon<F>(
-    pool: Option<&rayon::ThreadPool>,
+    pool: Option<&std::sync::Arc<rayon::ThreadPool>>,
     n_panels_m: usize,
     n_panels_n: usize,
     mr: usize,
@@ -895,7 +895,6 @@ unsafe fn chunked_dispatch_rayon<F>(
 where
     F: Fn(usize, usize, usize, usize, usize) -> TractResult<()> + Sync,
 {
-    use rayon::prelude::*;
     if n_panels_m == 0 || n_panels_n == 0 {
         return Ok(());
     }
@@ -907,25 +906,21 @@ where
         // grid as a single chunk on the calling thread. Closure handles its own TLS scope.
         return run_chunk(0, n_panels_m, 0, n_panels_n, 1);
     }
-    let use_global = pool.is_none();
+    let executor = pool.map_or(Executor::RayonGlobal, |p| Executor::MultiThread(p.clone()));
     let cpt = chunks_per_thread(packed_operand_bytes(n_panels_m, n_panels_n, mr, nr, k, elem));
-    let body = || {
-        let nth = rayon::current_num_threads();
-        let (nchunks_m, nchunks_n, dr_m, dr_n) =
-            chunk_grid(n_panels_m, n_panels_n, mr, nr, nth, cpt);
-        let total = nchunks_m * nchunks_n;
-        let concurrency = nth.min(total);
-        (0..total).into_par_iter().try_for_each(|idx| {
-            let im = idx % nchunks_m;
-            let in_ = idx / nchunks_m;
-            let ia_start = im * dr_m;
-            let ia_end = (ia_start + dr_m).min(n_panels_m);
-            let ib_start = in_ * dr_n;
-            let ib_end = (ib_start + dr_n).min(n_panels_n);
-            run_chunk(ia_start, ia_end, ib_start, ib_end, concurrency)
-        })
-    };
-    if use_global { body() } else { pool.unwrap().install(body) }
+    let nth = pool.map_or_else(rayon::current_num_threads, |p| p.current_num_threads());
+    let (nchunks_m, nchunks_n, dr_m, dr_n) = chunk_grid(n_panels_m, n_panels_n, mr, nr, nth, cpt);
+    let total = nchunks_m * nchunks_n;
+    let concurrency = nth.min(total);
+    crate::multithread::run_indexed(&executor, total, |idx| {
+        let im = idx % nchunks_m;
+        let in_ = idx / nchunks_m;
+        let ia_start = im * dr_m;
+        let ia_end = (ia_start + dr_m).min(n_panels_m);
+        let ib_start = in_ * dr_n;
+        let ib_end = (ib_start + dr_n).min(n_panels_n);
+        run_chunk(ia_start, ia_end, ib_start, ib_end, concurrency)
+    })
 }
 
 #[cfg(all(test, feature = "multithread-mm"))]
@@ -934,7 +929,7 @@ mod dispatch_tests {
     use std::sync::Mutex;
 
     fn dispatch(
-        pool: Option<&rayon::ThreadPool>,
+        pool: Option<&std::sync::Arc<rayon::ThreadPool>>,
     ) -> Vec<(usize, usize, usize, usize, Option<usize>)> {
         let calls = Mutex::new(vec![]);
         unsafe {
@@ -951,7 +946,7 @@ mod dispatch_tests {
     #[test]
     #[cfg_attr(target_family = "wasm", ignore = "rayon cannot spawn pool threads on wasm")]
     fn one_thread_pool_runs_inline() {
-        let pool = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+        let Executor::MultiThread(pool) = Executor::multithread(1) else { panic!() };
         // Off any rayon worker, so a global-pool dispatch would show up as Some(index).
         assert_eq!(dispatch(Some(&pool)), vec![(0, 32, 0, 32, None)]);
     }
@@ -1182,7 +1177,7 @@ mod blocked_walk_tests {
     fn long_k_gemv_threads_below_the_panel_gate() {
         use std::sync::atomic::AtomicUsize;
         use std::sync::atomic::Ordering;
-        let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap();
+        let Executor::MultiThread(pool) = Executor::multithread(4) else { panic!() };
         let work_items = |k: usize| {
             let calls = AtomicUsize::new(0);
             unsafe {
@@ -1216,7 +1211,7 @@ mod blocked_walk_tests {
     fn heavy_matmat_threads_below_the_panel_gate() {
         use std::sync::atomic::AtomicUsize;
         use std::sync::atomic::Ordering;
-        let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap();
+        let Executor::MultiThread(pool) = Executor::multithread(4) else { panic!() };
         let work_items = |k: usize| {
             let calls = AtomicUsize::new(0);
             let macs = matmat_gate_macs(16, 400, k);
