@@ -123,8 +123,15 @@ impl EvalOp for Cast {
     fn eval(&self, ctx: &EvalContext, inputs: TVec<TValue>) -> TractResult<TVec<TValue>> {
         let input = args_1!(inputs);
         if input.datum_type() == self.to {
-            Ok(tvec!(input))
-        } else if let Some(output) = par_float_cast(&input, self.to)? {
+            return Ok(tvec!(input));
+        }
+        if (input.datum_type(), self.to) == (DatumType::I32, DatumType::F32)
+            && input.is_exclusive()
+            && input.is_plain_ram()
+        {
+            return Ok(tvec!(i32_to_f32_in_place(input.into_tensor())?.into_tvalue()));
+        }
+        if let Some(output) = par_float_cast(&input, self.to)? {
             Ok(tvec!(output.into_tvalue()))
         } else if input.datum_type() == TDim::datum_type() {
             let mut tmp = Tensor::zero_dt(i64::datum_type(), input.shape())?;
@@ -141,6 +148,17 @@ impl EvalOp for Cast {
             Ok(tvec!(input.cast_to_dt(self.to)?.into_owned().into_tvalue()))
         }
     }
+}
+
+/// Casts to f32 over the i32 items, sparing a second buffer of the same size.
+fn i32_to_f32_in_place(mut tensor: Tensor) -> TractResult<Tensor> {
+    let len = tensor.len();
+    par_chunks_mut(tensor.try_as_plain_ram_mut()?.as_slice_mut::<i32>()?, 1, len, |_, chunk| {
+        vectorized(|| chunk.iter_mut().for_each(|x| *x = (*x as f32).to_bits() as i32));
+        Ok(())
+    })?;
+    unsafe { tensor.set_datum_type(DatumType::F32) };
+    Ok(tensor)
 }
 
 /// An f16 to f32, f32 to f16 or i32 to f32 cast, converted across the executor's threads; `None`
@@ -283,4 +301,24 @@ impl TypedOp for Cast {
     }
 
     as_op!();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn i32_to_f32_is_the_same_in_place_and_shared() -> TractResult<()> {
+        let items = (-2000..2000).map(|i| i * 1_048_573).chain([i32::MIN, i32::MAX]);
+        let tensor = tensor1(&items.collect::<Vec<_>>());
+        let expected = tensor.cast_to::<f32>()?.into_owned();
+        let shared = tensor.clone().into_arc_tensor();
+        let ctx = EvalContext::out_of_plan();
+        for input in [tensor.into_tvalue(), shared.clone().into_tvalue()] {
+            let found = cast(DatumType::F32).eval(&ctx, tvec!(input))?;
+            assert_eq!(*found[0], expected);
+        }
+        assert_eq!(shared.datum_type(), DatumType::I32);
+        Ok(())
+    }
 }
