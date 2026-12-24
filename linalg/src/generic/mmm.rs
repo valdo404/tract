@@ -25,21 +25,27 @@ macro_rules! scalar {
 macro_rules! per_row {
     ($ab: expr, $m: expr, $f: expr) => {
         for i in 0..$ab.len() {
+            let row = *$m.add(i);
             for j in 0..$ab[0].len() {
-                $ab[i][j] = $f(*$m.add(i), $ab[i][j])
+                $ab[i][j] = $f(row, $ab[i][j])
             }
         }
     };
 }
 
 macro_rules! per_col {
-    ($ab: expr, $m: expr, $f: expr) => {
+    ($ab: expr, $m: expr, $f: expr) => {{
+        // Read once, for the compiler not to fear that the writes to the tile change them.
+        let mut cols = $ab[0];
+        for j in 0..cols.len() {
+            cols[j] = *$m.add(j);
+        }
         for i in 0..$ab.len() {
-            for j in 0..$ab[0].len() {
-                $ab[i][j] = $f(*$m.add(j), $ab[i][j])
+            for j in 0..cols.len() {
+                $ab[i][j] = $f(cols[j], $ab[i][j])
             }
         }
-    };
+    }};
 }
 
 unsafe fn add_mat_mul<const MR: usize, const NR: usize, TI, TA, TB>(
@@ -305,150 +311,165 @@ where
 {
     unsafe {
         let mut ab = [[TI::zero(); NR]; MR];
-        loop {
-            if pnl.is_null() {
-                break;
+        while !pnl.is_null() && !matches!(*pnl, FusedKerSpec::Done) {
+            if apply(&mut ab, &*pnl) != 0 {
+                return 1;
             }
-            match *pnl {
-                FusedKerSpec::Done => break,
-                FusedKerSpec::Clear => ab = std::mem::zeroed(),
-                FusedKerSpec::LoadTile(col_major, _row_major) => {
-                    for row in 0..MR {
-                        for col in 0..NR {
-                            ab[row][col] = *col_major.add(col * MR + row);
-                        }
+            pnl = pnl.add(1);
+        }
+    }
+    0
+}
+
+/// Runs one op of a kernel on the accumulators `ab`. 0 if it could.
+///
+/// Inlined, for a kernel with its own target features to have the loops compiled for them.
+#[inline(always)]
+pub(crate) unsafe fn apply<TI, const MR: usize, const NR: usize>(
+    ab: &mut [[TI; NR]; MR],
+    op: &FusedKerSpec<TI>,
+) -> isize
+where
+    TI: LADatum + ScaleShiftAndRound + AsPrimitive<TI>,
+    TI: AsPrimitive<f16> + AsPrimitive<f32> + AsPrimitive<f64>,
+    usize: AsPrimitive<TI>,
+    f16: AsPrimitive<TI>,
+    f32: AsPrimitive<TI>,
+    f64: AsPrimitive<TI>,
+    i8: AsPrimitive<TI>,
+    i32: AsPrimitive<TI>,
+{
+    unsafe {
+        match *op {
+            FusedKerSpec::Done => {}
+            FusedKerSpec::Clear => *ab = std::mem::zeroed(),
+            FusedKerSpec::LoadTile(col_major, _row_major) => {
+                for row in 0..MR {
+                    for col in 0..NR {
+                        ab[row][col] = *col_major.add(col * MR + row);
                     }
                 }
-                FusedKerSpec::ScalarAdd(a) => scalar!(ab, a, |a, b| a + b),
-                FusedKerSpec::ScalarMul(a) => scalar!(ab, a, |a, b| a * b),
-                FusedKerSpec::ScalarMin(m) => scalar!(ab, m, |a, b| if a < b { a } else { b }),
-                FusedKerSpec::ScalarMax(m) => scalar!(ab, m, |a, b| if a > b { a } else { b }),
-                FusedKerSpec::ScalarSub(m) => scalar!(ab, m, |a, b| a - b),
-                FusedKerSpec::ScalarSubF(m) => scalar!(ab, m, |a, b| b - a),
-                FusedKerSpec::LeakyRelu(m) => {
-                    scalar!(ab, m, |a, b| if b > TI::zero() { b } else { a * b })
-                }
-                FusedKerSpec::PerRowMin(m) => per_row!(ab, m, |a, b| if a < b { a } else { b }),
-                FusedKerSpec::PerRowMax(m) => per_row!(ab, m, |a, b| if a > b { a } else { b }),
-                FusedKerSpec::PerRowAdd(m) => per_row!(ab, m, |a, b| a + b),
-                FusedKerSpec::PerRowMul(m) => per_row!(ab, m, |a, b| a * b),
-                FusedKerSpec::PerRowSub(m) => per_row!(ab, m, |a, b| a - b),
-                FusedKerSpec::PerRowSubF(m) => per_row!(ab, m, |a, b| b - a),
-                FusedKerSpec::PerColMin(m) => per_col!(ab, m, |a, b| if a < b { a } else { b }),
-                FusedKerSpec::PerColMax(m) => per_col!(ab, m, |a, b| if a > b { a } else { b }),
-                FusedKerSpec::PerColAdd(m) => per_col!(ab, m, |a, b| a + b),
-                FusedKerSpec::PerColMul(m) => per_col!(ab, m, |a, b| a * b),
-                FusedKerSpec::PerColSub(m) => per_col!(ab, m, |a, b| a - b),
-                FusedKerSpec::PerColSubF(m) => per_col!(ab, m, |a, b| b - a),
-                FusedKerSpec::AddRowColProducts(rows, cols) => {
-                    for i in 0..MR {
-                        for j in 0..NR {
-                            ab[i][j] += *rows.add(i) * *cols.add(j);
-                        }
+            }
+            FusedKerSpec::ScalarAdd(a) => scalar!(ab, a, |a, b| a + b),
+            FusedKerSpec::ScalarMul(a) => scalar!(ab, a, |a, b| a * b),
+            FusedKerSpec::ScalarMin(m) => scalar!(ab, m, |a, b| if a < b { a } else { b }),
+            FusedKerSpec::ScalarMax(m) => scalar!(ab, m, |a, b| if a > b { a } else { b }),
+            FusedKerSpec::ScalarSub(m) => scalar!(ab, m, |a, b| a - b),
+            FusedKerSpec::ScalarSubF(m) => scalar!(ab, m, |a, b| b - a),
+            FusedKerSpec::LeakyRelu(m) => {
+                scalar!(ab, m, |a, b| if b > TI::zero() { b } else { a * b })
+            }
+            FusedKerSpec::PerRowMin(m) => per_row!(ab, m, |a, b| if a < b { a } else { b }),
+            FusedKerSpec::PerRowMax(m) => per_row!(ab, m, |a, b| if a > b { a } else { b }),
+            FusedKerSpec::PerRowAdd(m) => per_row!(ab, m, |a, b| a + b),
+            FusedKerSpec::PerRowMul(m) => per_row!(ab, m, |a, b| a * b),
+            FusedKerSpec::PerRowSub(m) => per_row!(ab, m, |a, b| a - b),
+            FusedKerSpec::PerRowSubF(m) => per_row!(ab, m, |a, b| b - a),
+            FusedKerSpec::PerColMin(m) => per_col!(ab, m, |a, b| if a < b { a } else { b }),
+            FusedKerSpec::PerColMax(m) => per_col!(ab, m, |a, b| if a > b { a } else { b }),
+            FusedKerSpec::PerColAdd(m) => per_col!(ab, m, |a, b| a + b),
+            FusedKerSpec::PerColMul(m) => per_col!(ab, m, |a, b| a * b),
+            FusedKerSpec::PerColSub(m) => per_col!(ab, m, |a, b| a - b),
+            FusedKerSpec::PerColSubF(m) => per_col!(ab, m, |a, b| b - a),
+            FusedKerSpec::AddRowColProducts(rows, cols) => {
+                let cols: [TI; NR] = std::array::from_fn(|j| *cols.add(j));
+                for i in 0..MR {
+                    let row = *rows.add(i);
+                    for j in 0..NR {
+                        ab[i][j] += row * cols[j];
                     }
                 }
-                FusedKerSpec::AddUnicast(other) => {
-                    if TI::datum_type().is_float() && other.item_size == 2 {
-                        add_unicast::<MR, NR, TI, f16>(&mut ab, &other)
-                    } else if TI::datum_type().is_float() && other.item_size == 4 {
-                        add_unicast::<MR, NR, TI, f32>(&mut ab, &other)
-                    } else if TI::datum_type().is_float() && other.item_size == 8 {
-                        add_unicast::<MR, NR, TI, f64>(&mut ab, &other)
-                    } else if TI::datum_type() == i32::datum_type() && other.item_size == 1 {
-                        add_unicast::<MR, NR, TI, i8>(&mut ab, &other)
-                    } else if TI::datum_type() == i32::datum_type() && other.item_size == 4 {
-                        add_unicast::<MR, NR, TI, i32>(&mut ab, &other)
-                    } else {
-                        unimplemented!("Missing AddUnicast type");
+            }
+            FusedKerSpec::AddUnicast(other) => {
+                if TI::datum_type().is_float() && other.item_size == 2 {
+                    add_unicast::<MR, NR, TI, f16>(ab, &other)
+                } else if TI::datum_type().is_float() && other.item_size == 4 {
+                    add_unicast::<MR, NR, TI, f32>(ab, &other)
+                } else if TI::datum_type().is_float() && other.item_size == 8 {
+                    add_unicast::<MR, NR, TI, f64>(ab, &other)
+                } else if TI::datum_type() == i32::datum_type() && other.item_size == 1 {
+                    add_unicast::<MR, NR, TI, i8>(ab, &other)
+                } else if TI::datum_type() == i32::datum_type() && other.item_size == 4 {
+                    add_unicast::<MR, NR, TI, i32>(ab, &other)
+                } else {
+                    unimplemented!("Missing AddUnicast type");
+                }
+            }
+            FusedKerSpec::ShiftLeft(shift) => {
+                for i in 0..MR {
+                    for j in 0..NR {
+                        ab[i][j] = ab[i][j].q_shl(shift);
                     }
                 }
-                FusedKerSpec::ShiftLeft(shift) => {
-                    for i in 0..MR {
-                        for j in 0..NR {
-                            ab[i][j] = ab[i][j].q_shl(shift);
-                        }
+            }
+            FusedKerSpec::RoundingShiftRight(shift, rp) => {
+                for i in 0..MR {
+                    for j in 0..NR {
+                        ab[i][j] = ab[i][j].q_shr(shift, rp);
                     }
                 }
-                FusedKerSpec::RoundingShiftRight(shift, rp) => {
-                    for i in 0..MR {
-                        for j in 0..NR {
-                            ab[i][j] = ab[i][j].q_shr(shift, rp);
-                        }
+            }
+            FusedKerSpec::QScale(shift, rp, mult) => {
+                for i in 0..MR {
+                    for j in 0..NR {
+                        ab[i][j] = ab[i][j].q_scale(Scaler::from_fuse_params(shift, rp, mult));
                     }
                 }
-                FusedKerSpec::QScale(shift, rp, mult) => {
-                    for i in 0..MR {
-                        for j in 0..NR {
-                            ab[i][j] = ab[i][j].q_scale(Scaler::from_fuse_params(shift, rp, mult));
+            }
+            FusedKerSpec::AddMatMul { k, pa, pb, packing } => {
+                use std::mem::transmute;
+                if TI::datum_type().is_float() {
+                    match packing {
+                        0 => add_mat_mul::<MR, NR, TI, TI, TI>(pa, pb, k, ab),
+                        1 => add_mat_mul::<MR, NR, TI, f16, f16>(pa, pb, k, ab),
+                        2 => add_mat_mul::<MR, NR, TI, f32, f32>(pa, pb, k, ab),
+                        3 => add_mat_mul::<MR, NR, TI, f16, f32>(pa, pb, k, ab),
+                        4 => add_mat_mul::<MR, NR, TI, f32, f16>(pa, pb, k, ab),
+                        5 => add_mat_mul_pq40::<MR, NR, f16, TI>(pa, pb, k, ab),
+                        6 => add_mat_mul_pq40_scales_at_end::<MR, NR, f16, TI>(pa, pb, k, ab),
+                        7 => add_mat_mul_pq40::<MR, NR, f32, TI>(pa, pb, k, ab),
+                        8 => add_mat_mul_pq20t::<MR, NR, f16, TI>(pa, pb, k, ab),
+                        9 => add_mat_mul_pq20t::<MR, NR, f32, TI>(pa, pb, k, ab),
+                        10 | 12 | 14 | 16 | 18 => {
+                            add_mat_mul_ggml::<MR, NR, f16, TI>(ggml_format(packing), pa, pb, k, ab)
                         }
+                        11 | 13 | 15 | 17 | 19 => {
+                            add_mat_mul_ggml::<MR, NR, f32, TI>(ggml_format(packing), pa, pb, k, ab)
+                        }
+                        _ => unreachable!(),
                     }
-                }
-                FusedKerSpec::AddMatMul { k, pa, pb, packing } => {
-                    use std::mem::transmute;
-                    if TI::datum_type().is_float() {
-                        match packing {
-                            0 => add_mat_mul::<MR, NR, TI, TI, TI>(pa, pb, k, &mut ab),
-                            1 => add_mat_mul::<MR, NR, TI, f16, f16>(pa, pb, k, &mut ab),
-                            2 => add_mat_mul::<MR, NR, TI, f32, f32>(pa, pb, k, &mut ab),
-                            3 => add_mat_mul::<MR, NR, TI, f16, f32>(pa, pb, k, &mut ab),
-                            4 => add_mat_mul::<MR, NR, TI, f32, f16>(pa, pb, k, &mut ab),
-                            5 => add_mat_mul_pq40::<MR, NR, f16, TI>(pa, pb, k, &mut ab),
-                            6 => add_mat_mul_pq40_scales_at_end::<MR, NR, f16, TI>(
-                                pa, pb, k, &mut ab,
-                            ),
-                            7 => add_mat_mul_pq40::<MR, NR, f32, TI>(pa, pb, k, &mut ab),
-                            8 => add_mat_mul_pq20t::<MR, NR, f16, TI>(pa, pb, k, &mut ab),
-                            9 => add_mat_mul_pq20t::<MR, NR, f32, TI>(pa, pb, k, &mut ab),
-                            10 | 12 | 14 | 16 | 18 => add_mat_mul_ggml::<MR, NR, f16, TI>(
-                                ggml_format(packing),
-                                pa,
-                                pb,
-                                k,
-                                &mut ab,
-                            ),
-                            11 | 13 | 15 | 17 | 19 => add_mat_mul_ggml::<MR, NR, f32, TI>(
-                                ggml_format(packing),
-                                pa,
-                                pb,
-                                k,
-                                &mut ab,
-                            ),
-                            _ => unreachable!(),
-                        }
-                    } else if TI::datum_type() == i32::datum_type() {
-                        // transmute to allow using explicitly i3 in add_mat_mul generic params
-                        let ab = transmute::<&mut [[TI; NR]; MR], &mut [[i32; NR]; MR]>(&mut ab);
-                        if packing == 0 {
-                            add_mat_mul::<MR, NR, i32, i32, i32>(pa, pb, k, ab)
-                        } else if packing == 1 {
-                            add_mat_mul::<MR, NR, i32, i8, i8>(pa, pb, k, ab)
-                        } else {
-                            return 1;
-                        }
+                } else if TI::datum_type() == i32::datum_type() {
+                    // transmute to allow using explicitly i3 in add_mat_mul generic params
+                    let ab = transmute::<&mut [[TI; NR]; MR], &mut [[i32; NR]; MR]>(ab);
+                    if packing == 0 {
+                        add_mat_mul::<MR, NR, i32, i32, i32>(pa, pb, k, ab)
+                    } else if packing == 1 {
+                        add_mat_mul::<MR, NR, i32, i8, i8>(pa, pb, k, ab)
                     } else {
                         return 1;
                     }
+                } else {
+                    return 1;
                 }
-                FusedKerSpec::Store(tile) => {
-                    if TI::datum_type().is_float() {
-                        match tile.item_size {
-                            2 => store_float_t::<MR, NR, f16, _>(&tile, &ab),
-                            4 => store_float_t::<MR, NR, f32, _>(&tile, &ab),
-                            8 => store_float_t::<MR, NR, f64, _>(&tile, &ab),
-                            _ => unimplemented!(),
-                        }
-                    } else {
-                        match tile.item_size {
-                            1 => store_t::<MR, NR, u8, _>(&tile, &ab),
-                            2 => store_t::<MR, NR, u16, _>(&tile, &ab),
-                            4 => store_t::<MR, NR, u32, _>(&tile, &ab),
-                            8 => store_t::<MR, NR, u64, _>(&tile, &ab),
-                            _ => unimplemented!(),
-                        }
+            }
+            FusedKerSpec::Store(tile) => {
+                if TI::datum_type().is_float() {
+                    match tile.item_size {
+                        2 => store_float_t::<MR, NR, f16, _>(&tile, ab),
+                        4 => store_float_t::<MR, NR, f32, _>(&tile, ab),
+                        8 => store_float_t::<MR, NR, f64, _>(&tile, ab),
+                        _ => unimplemented!(),
+                    }
+                } else {
+                    match tile.item_size {
+                        1 => store_t::<MR, NR, u8, _>(&tile, ab),
+                        2 => store_t::<MR, NR, u16, _>(&tile, ab),
+                        4 => store_t::<MR, NR, u32, _>(&tile, ab),
+                        8 => store_t::<MR, NR, u64, _>(&tile, ab),
+                        _ => unimplemented!(),
                     }
                 }
-            };
-            pnl = pnl.add(1);
+            }
         }
     }
     0
