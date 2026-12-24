@@ -2,6 +2,7 @@ use crate::model::{OnnxOpRegister, ParsingContext};
 use crate::pb::NodeProto;
 use tract_core::ops::cast::cast;
 use tract_core::tract_linalg::multithread::par_chunks_mut;
+use tract_core::tract_linalg::vectorized;
 use tract_hir::internal::*;
 use tract_hir::ops::quant::*;
 
@@ -301,10 +302,12 @@ fn dynamic_quantize_linear_u8(
     ys: &mut [u8],
 ) -> TractResult<()> {
     par_chunks_mut(ys, 1, xs.len(), |first, ys| {
-        xs[first..]
-            .iter()
-            .zip(ys.iter_mut())
-            .for_each(|(x, y)| *y = dynamic_quantize_linear_f32_u8(*x, scale, zero_point));
+        vectorized(|| {
+            xs[first..]
+                .iter()
+                .zip(ys.iter_mut())
+                .for_each(|(x, y)| *y = dynamic_quantize_linear_f32_u8(*x, scale, zero_point))
+        });
         Ok(())
     })
 }
@@ -317,7 +320,8 @@ fn par_min_max_with_zero(xs: &[f32]) -> TractResult<(f32, f32)> {
     par_chunks_mut(&mut found, 1, xs.len(), |first, found| {
         for (ix, found) in found.iter_mut().enumerate() {
             let start = (first + ix) * PIECE;
-            *found = min_max_with_zero(&xs[start..(start + PIECE).min(xs.len())]);
+            let piece = &xs[start..(start + PIECE).min(xs.len())];
+            *found = vectorized(|| min_max_with_zero(piece));
         }
         Ok(())
     })?;
@@ -331,6 +335,7 @@ fn par_min_max_with_zero(xs: &[f32]) -> TractResult<(f32, f32)> {
 /// Folded in sixteen independent lanes so the loop carries no element-to-element dependency.
 /// Each lane keeps the compare-and-select `if v < acc { v } else { acc }`: a NaN never replaces
 /// a lane and -0.0 never replaces the +0.0 seed, so the result matches a single scalar fold.
+#[inline(always)]
 fn min_max_with_zero(xs: &[f32]) -> (f32, f32) {
     const LANES: usize = 16;
     let mut lo = [0f32; LANES];
