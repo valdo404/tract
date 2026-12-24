@@ -1225,8 +1225,8 @@ mod blocked_walk_tests {
             calls.into_inner()
         };
         assert_eq!(work_items(144), 1);
-        assert_eq!(work_items(1024), 1);
-        assert!(work_items(2304) > 1);
+        assert_eq!(work_items(320), 1);
+        assert!(work_items(336) > 1);
     }
 
     /// The gate is a property of the problem, not only of the machine. On a part
