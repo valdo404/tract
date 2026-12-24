@@ -9,16 +9,14 @@
 {{ scalar("scalar_sub_flipped", "vsubps", from, to, flipped=true) }}
 
 {{L}}leaky_relu:
-    // can only use zmm12 to zmm15
-    // ymm15 <- alpha
-    vbroadcastss    zmm15, dword ptr [rdi + 8]
-    // ymm14 <- all zero
-    vpxorq          zmm14, zmm14, zmm14
+    {% set alpha = 15 if to < 15 else to + 1 %}
+    {% set zero = 14 if to < 14 else to + 2 %}
+    vbroadcastss    zmm{{alpha}}, dword ptr [rdi + 8]
+    vpxorq          zmm{{zero}}, zmm{{zero}}, zmm{{zero}}
 
     {% for reg in range(from, to + 1) %}
-        vcmpps      k1, zmm{{reg}}, zmm14, 1 // 1 means LT
-        // ymm12 <- alpha * x if < 0
-        vmulps      zmm{{reg}} {k1}, zmm{{reg}}, zmm15
+        vcmpps      k1, zmm{{reg}}, zmm{{zero}}, 1 // 1 means LT
+        vmulps      zmm{{reg}} {k1}, zmm{{reg}}, zmm{{alpha}}
     {% endfor %}
     // select muled of orginal
 
