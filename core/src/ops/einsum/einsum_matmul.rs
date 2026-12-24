@@ -412,6 +412,9 @@ pub struct EinSumMatMul {
     pub n: TDim,
 }
 
+/// Below this many items along an axis, tile padding costs more than a scattered store.
+const MIN_STORE_VECTOR: i64 = 16;
+
 impl EinSumMatMul {
     pub fn m_axis(&self) -> &Axis {
         self.op.axes.axis(self.m_axis).unwrap()
@@ -439,6 +442,26 @@ impl EinSumMatMul {
     }
     pub fn c_n(&self) -> Option<usize> {
         self.n_axis().outputs[0].first().cloned()
+    }
+
+    /// Whether to swap the operands so that C is contiguous along `m`, `None` where the
+    /// kernels have no preference or C is contiguous along neither axis.
+    fn store_orientation(
+        &self,
+        model: &TypedModel,
+        node: &TypedNode,
+        compute_dt: DatumType,
+    ) -> Option<bool> {
+        let (m, n) = (self.m.as_i64()?, self.n.as_i64()?);
+        if m < MIN_STORE_VECTOR
+            || n < MIN_STORE_VECTOR
+            || !tract_linalg::MmmDispatch::native().prefers_m_contiguous_store(compute_dt)
+        {
+            return None;
+        }
+        let shape = &model.outlet_fact(node.id.into()).ok()?.shape;
+        let inner = (0..shape.rank()).rev().find(|&ax| !shape[ax].is_one())?;
+        (Some(inner) == self.c_m() || Some(inner) == self.c_n()).then(|| Some(inner) == self.c_n())
     }
 
     fn new(
@@ -542,6 +565,8 @@ impl TypedOp for EinSumMatMul {
             false
         } else if b.datum_type == DatumType::BF16 && !both_bf16 {
             true
+        } else if let Some(transpose) = self.store_orientation(model, node, compute_dt) {
+            transpose
         } else if self.m == self.n {
             // Either side fits the kernel equally, so keep the constant on A: it
             // is packed once at load, while a dynamic A is packed every call.

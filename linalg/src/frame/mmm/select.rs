@@ -239,6 +239,12 @@ impl MmmDispatch {
             .collect()
     }
 
+    /// Whether the matrix kernels for this accumulator write vectors only to a C contiguous
+    /// along `m`, and one item at a time otherwise.
+    pub fn prefers_m_contiguous_store(&self, accumulator: DatumType) -> bool {
+        accumulator == DatumType::F32 && self.isa.has(crate::isa::Isa::X86_64Fma)
+    }
+
     /// This platform’s tiers, highest precedence first: the ladder [`Self::preferred`] walks.
     pub fn tiers(&self) -> &[&'static crate::mmm_tiers::MmmTier] {
         &self.tiers
