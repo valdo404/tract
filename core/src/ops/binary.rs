@@ -1604,9 +1604,8 @@ mod tests {
     use super::*;
 
     /// Reproducer for the OptBinUnicast panic seen on Nemotron decoder CI
-    /// (cuda-lovelace + Darwin). A 1-D tensor that goes through `insert_axis`
-    /// twice ends up with declared shape `[1, 1, 640]` but strides `[1, 1, 1]`
-    /// instead of the natural `[640, 640, 1]`. TensorView::at_prefix then
+    /// (cuda-lovelace + Darwin): a tensor of shape `[1, 1, 640]` with strides
+    /// `[1, 1, 1]` instead of the natural `[640, 640, 1]`. TensorView::at_prefix then
     /// returns a view whose `len()` reads `strides[1] = 1`, so the unicast
     /// kernel sees `a.len = 1, b.len = 640` and OOBs into the tile buffer.
     ///
@@ -1616,24 +1615,14 @@ mod tests {
     /// `BinMiniOp::eval` and produces correct output.
     #[test]
     fn opt_bin_unicast_falls_back_on_non_natural_strides() {
-        // Construct `a` the way the LSTM bias path does: build a 640-element
-        // 1-D tensor, then insert two leading unit dims.
         let a_data: Vec<f32> = (0..640).map(|i| i as f32).collect();
         let mut a = tensor1(&a_data);
-        a.insert_axis(0).unwrap();
-        a.insert_axis(0).unwrap();
-        assert_eq!(a.shape(), &[1, 1, 640]);
-        assert_eq!(a.strides(), &[1, 1, 1]);
+        unsafe { a.set_geometry_unchecked(&[1, 1, 640], &[1, 1, 1]) };
         assert_ne!(a.strides(), &*Tensor::natural_strides(a.shape()));
 
         // `b` is a normal contiguous tensor of the same declared shape.
         let b_data: Vec<f32> = vec![1.0; 640];
-        let mut b = tensor1(&b_data);
-        b.insert_axis(0).unwrap();
-        b.insert_axis(0).unwrap();
-        // Reset b to natural strides so we exercise only the a-broken path
-        // and let the b-side go through cleanly.
-        b = b.into_shape(&[1, 1, 640]).unwrap();
+        let b = tensor1(&b_data).into_shape(&[1, 1, 640]).unwrap();
 
         let linalg_fn = Func::BinUnicast(BinOp::Add)
             .bin(f32::datum_type())
