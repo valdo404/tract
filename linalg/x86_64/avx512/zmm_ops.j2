@@ -1,14 +1,15 @@
 
 {% macro scalar(label, op, from, to, flipped=false) %}
+{% set tmp = 12 if to < 12 else to + 1 %}
 {{L}}{{label}}:
-    vbroadcastss    zmm12, dword ptr [rdi + 8]
+    vbroadcastss    zmm{{tmp}}, dword ptr [rdi + 8]
     {% if flipped %}
         {% for reg in range(from, to + 1) %}
-            {{op}}          zmm{{reg}}, zmm{{reg}}, zmm12
+            {{op}}          zmm{{reg}}, zmm{{reg}}, zmm{{tmp}}
         {% endfor %}
     {% else %}
         {% for reg in range(from, to + 1) %}
-            {{op}}          zmm{{reg}}, zmm12, zmm{{reg}}
+            {{op}}          zmm{{reg}}, zmm{{tmp}}, zmm{{reg}}
         {% endfor %}
     {% endif %}
 
