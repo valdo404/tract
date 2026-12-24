@@ -17,7 +17,7 @@ use crate::mmm::{MMMInputFormat, MMMInputValue, PackedExoticFact};
 use crate::pack::PackedFormat;
 
 /// Whether a k-contiguous source is packed panel by panel too, which takes a fast transpose.
-const PACKS_K_CONTIGUOUS: bool = cfg!(target_arch = "x86_64");
+const PACKS_K_CONTIGUOUS: bool = cfg!(any(target_arch = "x86_64", target_arch = "aarch64"));
 
 /// One batch item of `tensor`, packed lazily to `format`.
 ///
