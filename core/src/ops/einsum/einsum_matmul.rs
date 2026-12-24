@@ -3,6 +3,7 @@ use std::ops::Deref;
 
 use tract_itertools::{izip, multiunzip};
 use tract_linalg::block_quant::PackedBlockQuantFormat;
+use tract_linalg::mmm::StoreAxis;
 
 use super::*;
 use crate::ops::cast::cast;
@@ -444,24 +445,25 @@ impl EinSumMatMul {
         self.n_axis().outputs[0].first().cloned()
     }
 
-    /// Whether to swap the operands so that C is contiguous along `m`, `None` where the
-    /// kernels have no preference or C is contiguous along neither axis.
+    /// Whether to swap the operands so that C is contiguous along the axis the kernels store
+    /// vectors to, `None` where they have no preference or C is contiguous along neither axis.
     fn store_orientation(
         &self,
         model: &TypedModel,
         node: &TypedNode,
         compute_dt: DatumType,
     ) -> Option<bool> {
-        let (m, n) = (self.m.as_i64()?, self.n.as_i64()?);
-        if m < MIN_STORE_VECTOR
-            || n < MIN_STORE_VECTOR
-            || !tract_linalg::MmmDispatch::native().prefers_m_contiguous_store(compute_dt)
-        {
+        let axis = tract_linalg::MmmDispatch::native().vector_store_axis(compute_dt)?;
+        if self.m.as_i64()? < MIN_STORE_VECTOR || self.n.as_i64()? < MIN_STORE_VECTOR {
             return None;
         }
+        let (wanted, other) = match axis {
+            StoreAxis::M => (self.c_m(), self.c_n()),
+            StoreAxis::N => (self.c_n(), self.c_m()),
+        };
         let shape = &model.outlet_fact(node.id.into()).ok()?.shape;
-        let inner = (0..shape.rank()).rev().find(|&ax| !shape[ax].is_one())?;
-        (Some(inner) == self.c_m() || Some(inner) == self.c_n()).then(|| Some(inner) == self.c_n())
+        let inner = Some((0..shape.rank()).rev().find(|&ax| !shape[ax].is_one())?);
+        (inner == wanted || inner == other).then(|| inner == other)
     }
 
     fn new(
