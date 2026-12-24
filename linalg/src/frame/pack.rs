@@ -251,9 +251,7 @@ impl PackedFormat {
         let k = t.shape()[k_axis];
         let mn = t.shape()[mn_axis];
         let packed_len = self.len(k, mn);
-        let panel_len = self.single_panel_len(k);
-        let panel_bytes = panel_len * t.datum_type().size_of();
-        let strides = t.strides();
+        let panel_bytes = self.single_panel_len(k) * t.datum_type().size_of();
         unsafe {
             let mut packed = Blob::new_for_size_and_align(
                 t.datum_type().size_of() * packed_len,
@@ -267,51 +265,7 @@ impl PackedFormat {
                 // denormals and stall the fp pipeline. Zero the partial panel.
                 packed.as_bytes_mut()[(mn / self.r) * panel_bytes..].fill(0u8);
             }
-            let (k_stride, mn_stride) = (strides[k_axis], strides[mn_axis]);
-            if panel_bytes > 0
-                && (mn_stride == 1 || k_stride == 1)
-                && should_parallel_pack(
-                    mn.divceil(self.r),
-                    k * mn * t.datum_type().size_of(),
-                    packed_len,
-                )
-            {
-                // For these two layouts `pack_t` writes a column range from the range's first
-                // panel, so panels split freely; the strided fallback lays out all of mn at once.
-                let src = t.as_ptr_unchecked::<u8>() as usize;
-                let dt = t.datum_type();
-                crate::multithread::par_chunks_mut(
-                    packed.as_bytes_mut(),
-                    panel_bytes,
-                    packed_len,
-                    |first, chunk| {
-                        let panels = chunk.len() / panel_bytes;
-                        let mn_range = first * self.r..((first + panels) * self.r);
-                        dispatch_copy!(Self::pack_t(dt)(
-                            self,
-                            chunk.as_mut_ptr() as _,
-                            src as *const _,
-                            mn,
-                            k_stride,
-                            mn_stride,
-                            0..k,
-                            mn_range
-                        ));
-                        Ok(())
-                    },
-                )?;
-            } else {
-                dispatch_copy!(Self::pack_t(t.datum_type())(
-                    self,
-                    packed.as_mut_ptr() as _,
-                    t.as_ptr_unchecked(),
-                    mn,
-                    k_stride,
-                    mn_stride,
-                    0..k,
-                    0..mn
-                ));
-            }
+            self.pack_all(packed.as_bytes_mut(), t, k_axis, mn_axis)?;
             Ok(Box::new(EagerPackedInput {
                 fact: PackedExoticFact { format: Box::new(self.clone()), mn: mn.to_dim(), k },
                 packed: packed.into(),
@@ -369,19 +323,65 @@ impl PackedFormat {
             dst.fact.k,
             dst.mn
         );
-        let strides = t.strides();
         let packed = Arc::get_mut(&mut dst.packed).context("Packed buffer is shared")?;
+        unsafe { self.pack_all(packed.as_bytes_mut(), t, k_axis, mn_axis) }
+    }
+
+    /// Pack the whole of `t` into `packed`, across the threads when there is enough of it.
+    ///
+    /// `packed` must be aligned for this format and hold all its panels.
+    unsafe fn pack_all(
+        &self,
+        packed: &mut [u8],
+        t: &TensorView,
+        k_axis: usize,
+        mn_axis: usize,
+    ) -> TractResult<()> {
+        let dt = t.datum_type();
+        let (k, mn) = (t.shape()[k_axis], t.shape()[mn_axis]);
+        let (k_stride, mn_stride) = (t.strides()[k_axis], t.strides()[mn_axis]);
+        let packed_len = self.len(k, mn);
+        let panel_bytes = self.single_panel_len(k) * dt.size_of();
         unsafe {
-            dispatch_copy!(Self::pack_t(t.datum_type())(
-                self,
-                packed.as_mut_ptr() as _,
-                t.as_ptr_unchecked(),
-                mn,
-                strides[k_axis],
-                strides[mn_axis],
-                0..k,
-                0..mn
-            ));
+            if panel_bytes > 0
+                && (mn_stride == 1 || k_stride == 1)
+                && should_parallel_pack(mn.divceil(self.r), k * mn * dt.size_of(), packed_len)
+            {
+                // For these two layouts `pack_t` writes a column range from the range's first
+                // panel, so panels split freely; the strided fallback lays out all of mn at once.
+                let src = t.as_ptr_unchecked::<u8>() as usize;
+                crate::multithread::par_chunks_mut(
+                    &mut packed[..packed_len * dt.size_of()],
+                    panel_bytes,
+                    packed_len,
+                    |first, chunk| {
+                        let panels = chunk.len() / panel_bytes;
+                        let mn_range = first * self.r..((first + panels) * self.r);
+                        dispatch_copy!(Self::pack_t(dt)(
+                            self,
+                            chunk.as_mut_ptr() as _,
+                            src as *const _,
+                            mn,
+                            k_stride,
+                            mn_stride,
+                            0..k,
+                            mn_range
+                        ));
+                        Ok(())
+                    },
+                )?;
+            } else {
+                dispatch_copy!(Self::pack_t(dt)(
+                    self,
+                    packed.as_mut_ptr() as _,
+                    t.as_ptr_unchecked(),
+                    mn,
+                    k_stride,
+                    mn_stride,
+                    0..k,
+                    0..mn
+                ));
+            }
         }
         Ok(())
     }
@@ -2527,15 +2527,17 @@ mod test {
         // Panel tails (end padding record, alignment) are never written: compare the k * r values.
         let pack = |format: &super::PackedFormat, t: &Tensor, k_axis: usize, mn_axis: usize| {
             let k = t.shape()[k_axis];
+            let values = |packed: &EagerPackedInput| {
+                let len = k * format.r * t.datum_type().size_of();
+                let panels = packed.packed.as_bytes().chunks(packed.panel_bytes);
+                panels.flat_map(|panel| panel[..len].to_vec()).collect::<Vec<u8>>()
+            };
             let packed = format.pack_tensor_view(&t.view(), k_axis, mn_axis).unwrap();
-            let packed = packed.downcast_ref::<EagerPackedInput>().unwrap();
-            let values = k * format.r * t.datum_type().size_of();
+            let packed = values(packed.downcast_ref::<EagerPackedInput>().unwrap());
+            let mut refilled = format.new_packed_buffer(k, t.shape()[mn_axis]).unwrap();
+            format.repack_tensor_view(&mut refilled, &t.view(), k_axis, mn_axis).unwrap();
+            assert!(values(&refilled) == packed);
             packed
-                .packed
-                .as_bytes()
-                .chunks(packed.panel_bytes)
-                .flat_map(|panel| panel[..values].to_vec())
-                .collect::<Vec<u8>>()
         };
         let executors = [Executor::multithread(1), Executor::multithread(4)];
         for dt in [DatumType::U8, DatumType::F16, DatumType::F32] {
