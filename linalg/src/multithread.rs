@@ -69,8 +69,6 @@ thread_local! {
 ///
 /// Read at kernel-pick time, which is before the rayon install at dispatch, so
 /// the Apple matrix policy can score a kernel by the pool that will run it.
-/// The policy is macOS-only; other targets compile this and do not call it.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub fn current_executor_threads() -> usize {
     match current_tract_executor() {
         Executor::SingleThread => 1,
@@ -172,6 +170,33 @@ pub fn current_threading_element_threshold() -> usize {
 #[cfg(feature = "multithread-mm")]
 pub fn set_threading_element_threshold(elements: usize) {
     THREADING_ELEMENT_THRESHOLD.store(elements, Ordering::Relaxed);
+}
+
+/// Whether `count` jobs of equal size are better run side by side, one thread each, than one
+/// after the other with every thread in each: when they fill the threads evenly enough.
+pub fn jobs_fill_executor(count: usize) -> bool {
+    let threads = current_executor_threads();
+    threads > 1 && (count.is_multiple_of(threads) || count >= 4 * threads)
+}
+
+/// Run `f(0)` to `f(count - 1)` side by side on the current executor, each of them
+/// single-threaded. One after the other, in order, when the executor has a single thread.
+pub fn par_jobs(count: usize, f: impl Fn(usize) -> TractResult<()> + Sync) -> TractResult<()> {
+    #[cfg(feature = "multithread-mm")]
+    {
+        use rayon::prelude::*;
+        let run = || {
+            (0..count)
+                .into_par_iter()
+                .try_for_each(|job| multithread_tract_scope(Executor::SingleThread, || f(job)))
+        };
+        match current_tract_executor() {
+            Executor::SingleThread => (),
+            Executor::MultiThread(pool) => return pool.install(run),
+            Executor::RayonGlobal => return run(),
+        }
+    }
+    (0..count).try_for_each(f)
 }
 
 /// Process `out` in parallel over its outer (row) axis, dispatching across the
