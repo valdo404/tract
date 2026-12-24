@@ -96,6 +96,26 @@ unsafe fn add_mat_mul(ab: &mut Tile, is_zero: bool, k: usize, pa: *const u8, pb:
     }
 }
 
+#[inline]
+#[target_feature(enable = "avx512f")]
+unsafe fn load_cols(cols: *const i32) -> [__m512i; 2] {
+    unsafe { [_mm512_loadu_epi32(cols), _mm512_loadu_epi32(cols.add(16))] }
+}
+
+/// Replaces each vector of the tile by `f(vector, row, half of the row)`.
+#[inline]
+#[target_feature(enable = "avx512f")]
+unsafe fn each_vector(ab: &mut Tile, f: impl Fn(__m512i, usize, usize) -> __m512i) {
+    for (ix, row) in ab.iter_mut().enumerate() {
+        for half in 0..2 {
+            unsafe {
+                let at = row.as_mut_ptr().add(16 * half);
+                _mm512_store_epi32(at, f(_mm512_load_epi32(at), ix, half));
+            }
+        }
+    }
+}
+
 #[target_feature(enable = "avx512f,avx512bw,avx512vl")]
 unsafe fn kernel_avx512(mut op: *const FusedKerSpec<i32>) -> isize {
     unsafe {
@@ -119,6 +139,36 @@ unsafe fn kernel_avx512(mut op: *const FusedKerSpec<i32>) -> isize {
                         _mm512_storeu_epi32(to, _mm512_load_epi32(row.as_ptr()));
                         _mm512_storeu_epi32(to.add(16), _mm512_load_epi32(row.as_ptr().add(16)));
                     }
+                }
+                FusedKerSpec::AddRowColProducts(rows, cols) => {
+                    let cols = load_cols(*cols);
+                    each_vector(&mut ab.0, |x, row, half| {
+                        let row = _mm512_set1_epi32(*rows.add(row));
+                        _mm512_add_epi32(x, _mm512_mullo_epi32(row, cols[half]))
+                    });
+                    is_zero = false;
+                }
+                FusedKerSpec::PerColAdd(cols) => {
+                    let cols = load_cols(*cols);
+                    each_vector(&mut ab.0, |x, _, half| _mm512_add_epi32(x, cols[half]));
+                    is_zero = false;
+                }
+                FusedKerSpec::PerColSubF(cols) => {
+                    let cols = load_cols(*cols);
+                    each_vector(&mut ab.0, |x, _, half| _mm512_sub_epi32(x, cols[half]));
+                    is_zero = false;
+                }
+                FusedKerSpec::PerRowAdd(rows) => {
+                    each_vector(&mut ab.0, |x, row, _| {
+                        _mm512_add_epi32(x, _mm512_set1_epi32(*rows.add(row)))
+                    });
+                    is_zero = false;
+                }
+                FusedKerSpec::PerRowSubF(rows) => {
+                    each_vector(&mut ab.0, |x, row, _| {
+                        _mm512_sub_epi32(x, _mm512_set1_epi32(*rows.add(row)))
+                    });
+                    is_zero = false;
                 }
                 op => {
                     is_zero = false;
