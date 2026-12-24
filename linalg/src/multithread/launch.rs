@@ -4,13 +4,18 @@
 //! op after the other. So the thread that launches takes its share of the parts instead of
 //! sleeping until they are done, and the threads of the pool stay awake for a short while after
 //! each launch, looking for the next one.
+//!
+//! No more threads than the pool has may be awake. A thread too many shares the core of another,
+//! and rayon's own take long to fall asleep there: they yield some thirty times first, and wait
+//! for their turn after each. So a thread from outside of the pool is not helped by the pool but
+//! by a crew of one thread less, all of which it needs.
 use std::cell::Cell;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, Weak};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use rayon::prelude::*;
-use rayon::{ThreadPool, Yield};
+use rayon::{ThreadPool, ThreadPoolBuilder, Yield};
 use tract_data::internal::{TractError, TractResult};
 
 use super::Executor;
@@ -22,9 +27,37 @@ tract_data::declare_knob!(
     "Microseconds the threads of a pool stay awake after a parallel op, looking for the next one, sparing it their wake-up at the cost of the processor time they spend looking; 0 lets them sleep at once."
 );
 
-/// What the launches on one pool share.
+/// What the launches of one executor share.
 #[derive(Default)]
 struct PoolState {
+    /// The threads that help one from outside of the pool, if they can be spawned.
+    crew: OnceLock<Option<ThreadPool>>,
+    of_pool: Arc<Awake>,
+    of_crew: Arc<Awake>,
+}
+
+impl PoolState {
+    /// The threads to help the current one with, and which of them are awake.
+    fn helpers<'a>(&'a self, pool: &'a ThreadPool) -> (&'a ThreadPool, &'a Arc<Awake>) {
+        if pool.current_thread_index().is_none()
+            && let Some(crew) = self.crew.get_or_init(|| {
+                ThreadPoolBuilder::new()
+                    .thread_name(|n| format!("tract-crew-{n}"))
+                    .num_threads(pool.current_num_threads() - 1)
+                    .build()
+                    .ok()
+            })
+        {
+            (crew, &self.of_crew)
+        } else {
+            (pool, &self.of_pool)
+        }
+    }
+}
+
+/// The threads of a pool that look for a launch.
+#[derive(Default)]
+struct Awake {
     /// Threads awake between launches, or asked to be.
     lingering: AtomicUsize,
     /// End of the last launch, in microseconds since [`EPOCH`].
@@ -78,7 +111,7 @@ fn state_of(pool: &Arc<ThreadPool>) -> Arc<PoolState> {
 }
 
 /// Runs the jobs of the pool until none was launched for `linger` microseconds.
-fn linger_on(state: &PoolState, linger: usize) {
+fn linger_on(state: &Awake, linger: usize) {
     if !ENGAGED.get() {
         let _engaged = Engaged::enter();
         while now_us().saturating_sub(state.last_launch.load(Ordering::Relaxed)) < linger as u64 {
@@ -90,9 +123,8 @@ fn linger_on(state: &PoolState, linger: usize) {
     state.lingering.fetch_sub(1, Ordering::Relaxed);
 }
 
-fn keep_awake(pool: &ThreadPool, state: &Arc<PoolState>, linger: usize) {
+fn keep_awake(pool: &ThreadPool, state: &Arc<Awake>, wanted: usize, linger: usize) {
     state.last_launch.store(now_us(), Ordering::Relaxed);
-    let wanted = pool.current_num_threads() - 1;
     while state
         .lingering
         .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| (n < wanted).then_some(n + 1))
@@ -103,7 +135,7 @@ fn keep_awake(pool: &ThreadPool, state: &Arc<PoolState>, linger: usize) {
     }
 }
 
-/// Runs `f(0)` to `f(count - 1)` on the calling thread and on all threads of `pool` but one, each
+/// Runs `f(0)` to `f(count - 1)` on as many threads as `pool` has, the calling one included, each
 /// taking the next index as it gets free. The first error stops the launch.
 fn run_on_pool(
     pool: &Arc<ThreadPool>,
@@ -131,7 +163,9 @@ fn run_on_pool(
         }
     };
     let linger = TRACT_THREAD_LINGER_US.get();
-    pool.in_place_scope(|scope| {
+    let state = state_of(pool);
+    let (helpers, awake) = state.helpers(pool);
+    helpers.in_place_scope(|scope| {
         for _ in 1..threads {
             scope.spawn(|_| {
                 let _engaged = Engaged::enter();
@@ -150,7 +184,7 @@ fn run_on_pool(
         }
     });
     if linger > 0 {
-        keep_awake(pool, &state_of(pool), linger);
+        keep_awake(helpers, awake, pool.current_num_threads() - 1, linger);
     }
     failure.into_inner().unwrap().map_or(Ok(()), Err)
 }
@@ -262,15 +296,39 @@ mod tests {
     #[test]
     fn lingering_ends() {
         let pool = pool(4);
-        run_on_pool(&pool, 8, &|_| Ok(())).unwrap();
+        let launch = || run_on_pool(&pool, 8, &|_| Ok(())).unwrap();
+        launch();
+        pool.install(launch);
         let ran = AtomicBool::new(false);
         pool.install(|| ran.store(true, Ordering::Relaxed));
         assert!(ran.load(Ordering::Relaxed));
         let state = state_of(&pool);
         let since = Instant::now();
-        while state.lingering.load(Ordering::Relaxed) > 0 {
-            assert!(since.elapsed() < Duration::from_secs(20));
-            std::thread::sleep(Duration::from_millis(1));
+        for awake in [&state.of_pool, &state.of_crew] {
+            while awake.lingering.load(Ordering::Relaxed) > 0 {
+                assert!(since.elapsed() < Duration::from_secs(20));
+                std::thread::sleep(Duration::from_millis(1));
+            }
         }
+    }
+
+    /// Launches from inside and from outside of the pool never use more threads than it has.
+    #[test]
+    fn a_launch_uses_the_threads_of_the_pool_at_most() {
+        let pool = pool(3);
+        let launch = || {
+            let threads = Mutex::new(std::collections::HashSet::new());
+            for _ in 0..50 {
+                run_on_pool(&pool, 16, &|_| {
+                    threads.lock().unwrap().insert(std::thread::current().id());
+                    std::thread::sleep(Duration::from_micros(50));
+                    Ok(())
+                })
+                .unwrap();
+            }
+            threads.into_inner().unwrap().len()
+        };
+        assert!(launch() <= 3);
+        assert!(pool.install(launch) <= 3);
     }
 }
