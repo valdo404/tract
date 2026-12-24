@@ -72,6 +72,8 @@ pub mod fma_width;
 pub mod ln;
 pub mod max;
 pub mod min;
+#[cfg(target_arch = "x86_64")]
+pub mod pack;
 pub mod panel_extract;
 pub mod rms_norm;
 pub mod softmax;

@@ -279,6 +279,17 @@ impl OutputStore {
                 self.panel_row_byte_stride as usize * down
                     + self.panel_col_byte_stride as usize * right,
             );
+            let item = std::mem::size_of::<T>() as isize;
+            if src_rs == item && self.row_byte_stride == item {
+                for x in 0..width as isize {
+                    std::ptr::copy_nonoverlapping(
+                        src.offset(x * src_cs) as *const T,
+                        dst.offset(x * self.col_byte_stride) as *mut T,
+                        height,
+                    );
+                }
+                return;
+            }
             for y in 0..height as isize {
                 for x in 0..width as isize {
                     let value = src.offset(y * src_rs + x * src_cs) as *const T;

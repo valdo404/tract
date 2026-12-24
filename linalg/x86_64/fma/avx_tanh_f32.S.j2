@@ -314,6 +314,7 @@ avx_tanh_f32_{{suffix}} proc
 
     mov rsp, rbp
     pop rbp
+    vzeroupper
     ret
 
 {% set float %}{% if msvc %} real4 {%else%} .float {%endif%}{% endset %}
