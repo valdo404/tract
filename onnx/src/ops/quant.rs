@@ -278,9 +278,19 @@ impl Expansion for DynamicQuantizeLinear {
     }
 }
 
+/// Adding 1.5 * 2^23 leaves the nearest integer, ties to even, in the low bits of the float: this
+/// stands in for `round_ties_even` and a saturating cast, neither of which vectorizes on every
+/// target. It holds below 2^22, so the quotient is first clamped to one u8 range on each side,
+/// where the output saturates anyway. NaN quantizes to the zero point.
+#[inline(always)]
 fn dynamic_quantize_linear_f32_u8(x: f32, scale: f32, zero_point: u8) -> u8 {
-    (((x / scale).round_ties_even() as i32) + zero_point as i32)
-        .clamp(u8::MIN as i32, u8::MAX as i32) as u8
+    const ROUND: f32 = 12_582_912.0;
+    let v = x / scale;
+    let v = if v.is_nan() { 0.0 } else { v };
+    let v = if v > -256.0 { v } else { -256.0 };
+    let v = if v < 256.0 { v } else { 256.0 };
+    let rounded = (v + ROUND).to_bits() as i32 - ROUND.to_bits() as i32;
+    (rounded + zero_point as i32).clamp(u8::MIN as i32, u8::MAX as i32) as u8
 }
 
 fn dynamic_quantize_linear_u8(scale: f32, zero_point: u8, xs: &[f32], ys: &mut [u8]) {
@@ -412,6 +422,22 @@ mod tests {
             let (scale, zero_point) = scale_and_zero_point(v);
             assert!((scale - scale_ok).abs() < epsilon);
             assert_eq!(zero_point, *zero_point_ok);
+        }
+    }
+
+    #[test]
+    fn dynamic_quantize_linear_f32_u8_rounds_ties_to_even() {
+        let specials = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -0.0, 1e30, -1e30];
+        let quarters = (-2400..2400).map(|i| i as f32 * 0.25);
+        for x in quarters.chain(specials) {
+            for scale in [0.31, 1.0, 0.007] {
+                for zero_point in [0u8, 1, 127, 128, 255] {
+                    let expected = ((x / scale).round_ties_even() as i32 as i64 + zero_point as i64)
+                        .clamp(0, 255) as u8;
+                    let found = dynamic_quantize_linear_f32_u8(x, scale, zero_point);
+                    assert_eq!(found, expected, "x {x} scale {scale} zero point {zero_point}");
+                }
+            }
         }
     }
 
