@@ -271,7 +271,9 @@ impl<TI: LADatum> ScratchSpaceImpl<TI> {
                     // n-contiguous: set_from_tile then copies without transposing
                     // and the kernel's aligned bulk-store path applies.
                     // Walk C along its contiguous axis: across it, every tile lands on other pages.
-                    if store.row_byte_stride == store.item_size as isize {
+                    if store.row_byte_stride == store.item_size as isize
+                        && !specs.iter().any(|spec| spec.prefer_col_outer() == Some(false))
+                    {
                         self.prefer_col_outer = true;
                     }
                     let row_major = ker.stores_row_major_tile()
