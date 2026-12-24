@@ -13,8 +13,8 @@ use std::sync::Mutex;
 crate::declare_knob!(
     global TRACT_BLOB_CACHE_BYTES,
     usize,
-    0,
-    "Bytes of freed large tensor buffers kept for reuse by a later allocation of the same layout, sparing the page faults of fresh memory on every run at the cost of keeping that memory resident; 0, the default, frees them at once."
+    128 << 20,
+    "Bytes of freed large tensor buffers kept for reuse by a later allocation of the same layout, sparing the page faults of fresh memory on every run at the cost of keeping that memory resident; 0 frees them at once."
 );
 
 /// The smallest buffer kept by the freed-buffer cache: below it the allocator recycles memory

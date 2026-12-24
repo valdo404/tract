@@ -1132,8 +1132,9 @@ impl Tensor {
     }
 
     pub fn insert_axis(&mut self, axis: usize) -> TractResult<()> {
+        let stride = self.strides.get(axis).map_or(1, |s| s * self.shape[axis] as isize);
         self.shape.insert(axis, 1);
-        self.strides.insert(axis, self.strides.get(axis).copied().unwrap_or(1));
+        self.strides.insert(axis, stride);
         Ok(())
     }
 
@@ -2790,6 +2791,15 @@ mod tests {
     // Quantizing casts round the scaled value before adding the zero point, as
     // QuantizeLinear does: with an odd zero point, rounding after the addition
     // flips exact ties.
+    #[test]
+    fn insert_axis_keeps_natural_strides() {
+        for axis in 0..=2 {
+            let mut t = Tensor::zero::<f32>(&[3, 5]).unwrap();
+            t.insert_axis(axis).unwrap();
+            assert_eq!(t.strides(), &*Tensor::natural_strides(t.shape()), "axis {axis}");
+        }
+    }
+
     #[test]
     fn cast_f32_to_quantized_rounds_before_zero_point() {
         let x = tensor1(&[0.5f32, 1.5, 2.5, -0.5, -1.5, 0.25, 300.0]);

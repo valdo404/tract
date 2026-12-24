@@ -55,7 +55,13 @@ impl FusedSpec<'_> {
         if let FusedSpec::AddMatMul { a, b, .. } = self {
             let a_is_eager = a.format().is::<PackedFormat>();
             let b_is_eager = b.format().is::<PackedFormat>();
-            if a_is_eager == b_is_eager { None } else { Some(a_is_eager) }
+            if a_is_eager != b_is_eager {
+                return Some(a_is_eager);
+            }
+            // A panel made on demand is made again each time the walk comes back to it.
+            let a_on_demand = a.scratch_panel_buffer_layout().is_some();
+            let b_on_demand = b.scratch_panel_buffer_layout().is_some();
+            if a_on_demand == b_on_demand { None } else { Some(b_on_demand) }
         } else {
             None
         }

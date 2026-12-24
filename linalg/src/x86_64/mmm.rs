@@ -9,6 +9,7 @@ use crate::pack::PackedFormat;
 #[cfg(tract_avx512bf16)]
 use crate::pack::PackedHalfPairs;
 use crate::pack::PackedI8K4;
+use crate::strided_rows::StridedRows;
 
 #[cfg(tract_amx_int8)]
 use super::amx::PackedAmxA;
@@ -153,6 +154,9 @@ MMMExternKernel!(x86_64; avx512_mmm_f32_16x1 <f32>( 16, 1)@(512,4) isa(X86_64Avx
 MMMExternKernel!(x86_64; avx512_mmm_f32_16x12<f32>( 16,12)@(512,4) isa(X86_64Avx512f));
 MMMExternKernel!(x86_64; avx512_mmm_f32_16x8 <f32>( 16, 8)@(512,4) isa(X86_64Avx512f));
 MMMExternKernel!(x86_64; avx512_mmm_f32_32x6 <f32>( 32, 6)@(512,4) isa(X86_64Avx512f));
+MMMExternKernel!(x86_64; avx512_mmm_f32_32x12<f32>( 32,12)@(512,4) isa(X86_64Avx512f)
+    packing[1] = rows_b => |k| k.with_packing(f32::packing(32).align(512), StridedRows::new(12));
+);
 MMMExternKernel!(x86_64; avx512_mmm_f32_32x5 <f32>( 32, 5)@(512,4) isa(X86_64Avx512f));
 MMMExternKernel!(x86_64; avx512_mmm_f32_48x4 <f32>( 48, 4)@(512,4) isa(X86_64Avx512f));
 MMMExternKernel!(x86_64; avx512_mmm_f32_64x3 <f32>( 64, 3)@(512,4) isa(X86_64Avx512f));
@@ -446,31 +450,46 @@ inventory::submit! {
     }
 }
 
-/// Shape-adaptive AMX int8: the 16x16 hits the full tile (1024 B/tile, 16384 mul-adds per
-/// tdpbssd) and is the throughput champion when at least one tile of each dim is fully utilised;
-/// the 8x8 has lower per-call setup (1/4 the tile-store scratch, half the prefetch budget,
-/// smaller epilogue) and beats it on small problems where tile padding dominates. An unknown dim
-/// defaults to the champion. The exact crossover should be re-validated on AMX HW; oneDNN uses
-/// similar shape-based MR/NR selection for its BRGEMM ukernel variants.
+/// The int8 kernels of an AMX core: name, tile side, nanoseconds of a tile whatever `k`, and
+/// for each `k`. Setting tiles up makes an AMX call dear, and `k` cheap.
+#[cfg(tract_amx_int8)]
+const AMX_INT8_COSTS: [(&str, usize, f32, f32); 4] = [
+    ("avx512amx_mmm_i32_32x32", 32, 280.0, 1.0),
+    ("avx512amx_mmm_i32_16x16", 16, 130.0, 0.65),
+    ("avx512vnni_mmm_i32_16x16", 16, 90.0, 1.1),
+    ("avx512vnni_mmm_i32_8x8", 8, 35.0, 0.36),
+];
+
+/// Nanoseconds spent on each item of a tile that overhangs C, which goes through a buffer.
+#[cfg(tract_amx_int8)]
+const AMX_INT8_BORDER_ITEM: f32 = 0.5;
+
+/// The cheapest of the AMX and VNNI kernels for the shape. An unknown dim defaults to the 16x16
+/// AMX tile, which no shape makes very slow.
 #[cfg(tract_amx_int8)]
 fn amx_int8_preferred(
     _isa: &IsaSet,
     dt: DatumType,
     query: &Query,
-    _suitable: &[Suitable],
+    suitable: &[Suitable],
 ) -> Option<&'static str> {
-    match (dt, query.n) {
-        (DatumType::I32, Some(1)) => None,
-        (DatumType::I32, _) => {
-            let big = |o: Option<usize>, t: usize| o.is_none_or(|v| v >= t);
-            Some(if big(query.m, 16) && big(query.n, 16) && big(query.k, 64) {
-                avx512amx_mmm_i32_16x16.name.as_str()
-            } else {
-                avx512amx_mmm_i32_8x8.name.as_str()
-            })
-        }
-        _ => None,
+    if dt != DatumType::I32 || query.n == Some(1) {
+        return None;
     }
+    let (Some(m), Some(k), Some(n)) = (query.m, query.k, query.n) else {
+        return Some(avx512amx_mmm_i32_16x16.name.as_str());
+    };
+    let cost = |(_, side, fixed, by_k): &(&str, usize, f32, f32)| {
+        let tiles = m.div_ceil(*side) * n.div_ceil(*side);
+        let borders = tiles - (m / side) * (n / side);
+        tiles as f32 * (fixed + by_k * k as f32)
+            + (borders * side * side) as f32 * AMX_INT8_BORDER_ITEM
+    };
+    AMX_INT8_COSTS
+        .iter()
+        .filter(|(name, ..)| suitable.iter().any(|(mmm, ..)| mmm.name() == *name))
+        .min_by(|a, b| cost(a).total_cmp(&cost(b)))
+        .map(|(name, ..)| *name)
 }
 
 #[cfg(tract_amx_int8)]
@@ -625,6 +644,7 @@ inventory::submit! {
 /// measured together with `tract hwbench 3840,256,120,f32` (M,N divide every mr/nr) and
 /// normalised to the fastest kernel.
 const X86_F32_CHOICES: &[KernelChoice] = &[
+    KernelChoice { mr: 32, nr: 12, scale: 1.100, name: || avx512_mmm_f32_32x12.name.as_str() },
     KernelChoice { mr: 16, nr: 12, scale: 1.000, name: || avx512_mmm_f32_16x12.name.as_str() },
     KernelChoice { mr: 16, nr: 8, scale: 0.995, name: || avx512_mmm_f32_16x8.name.as_str() },
     KernelChoice { mr: 32, nr: 5, scale: 0.992, name: || avx512_mmm_f32_32x5.name.as_str() },

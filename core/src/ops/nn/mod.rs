@@ -26,6 +26,7 @@ pub use self::resize::{
 };
 pub use self::rms_norm::{RmsNorm, ScaledRmsNorm};
 pub use self::silu::Silu;
+pub(crate) use self::softmax::SoftmaxRowsF32;
 pub use self::softmax::{Softmax, SoftmaxKind};
 
 pub use crate::internal::*;
