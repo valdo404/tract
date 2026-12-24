@@ -3,6 +3,7 @@ use crate::ops::array::MultiBroadcastTo;
 use tract_linalg::half_slice::f16_to_f32;
 use tract_linalg::half_slice::f32_to_f16;
 use tract_linalg::multithread::par_chunks_mut;
+use tract_linalg::vectorized;
 
 pub fn cast(to: DatumType) -> Cast {
     Cast { to }
@@ -152,7 +153,9 @@ pub(crate) fn par_float_cast(input: &Tensor, to: DatumType) -> TractResult<Optio
         let mut output = unsafe { Tensor::uninitialized::<f32>(input.shape())? };
         let mut dst = output.try_as_plain_ram_mut()?;
         par_chunks_mut(dst.as_slice_mut::<f32>()?, 1, src.len(), |first, chunk| {
-            chunk.iter_mut().zip(&src[first..]).for_each(|(y, x)| *y = *x as f32);
+            vectorized(|| {
+                chunk.iter_mut().zip(&src[first..]).for_each(|(y, x)| *y = *x as f32);
+            });
             Ok(())
         })?;
         return Ok(Some(output));
