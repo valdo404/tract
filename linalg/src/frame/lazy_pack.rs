@@ -16,9 +16,12 @@ use tract_data::internal::*;
 use crate::mmm::{MMMInputFormat, MMMInputValue, PackedExoticFact};
 use crate::pack::PackedFormat;
 
+/// Whether a k-contiguous source is packed panel by panel too, which takes a fast transpose.
+const PACKS_K_CONTIGUOUS: bool = cfg!(target_arch = "x86_64");
+
 /// One batch item of `tensor`, packed lazily to `format`.
 ///
-/// Only built over a source whose mn axis has element stride 1 and whose every addressed
+/// Only built over a source whose mn or k axis has element stride 1 and whose every addressed
 /// element lies inside the allocation: `panel_bytes` reads it unchecked.
 #[derive(Clone, Hash, PartialEq, Eq)]
 pub struct LazyPackedInput {
@@ -29,12 +32,13 @@ pub struct LazyPackedInput {
     k: usize,
     mn: usize,
     k_stride: isize,
+    mn_stride: isize,
     prefetch_panels: usize,
 }
 
 impl LazyPackedInput {
     /// Wrap one `k_axis` x `mn_axis` matmul of `tensor`, starting `byte_offset` bytes in, for
-    /// `format`. None when the mn axis is not contiguous or the addressed range does not fit
+    /// `format`. None when neither axis is contiguous or the addressed range does not fit
     /// the allocation: the caller packs eagerly then.
     pub fn new(
         format: &PackedFormat,
@@ -56,8 +60,9 @@ impl LazyPackedInput {
         let k = tensor.shape()[k_axis];
         let mn = tensor.shape()[mn_axis];
         let k_stride = tensor.strides()[k_axis];
-        if tensor.strides()[mn_axis] != 1
-            || !spans_allocation(&tensor, byte_offset, k, mn, k_stride)
+        let mn_stride = tensor.strides()[mn_axis];
+        if (mn_stride != 1 && !(PACKS_K_CONTIGUOUS && k_stride == 1))
+            || !spans_allocation(&tensor, byte_offset, k, mn, k_stride, mn_stride)
         {
             return Ok(None);
         }
@@ -70,6 +75,7 @@ impl LazyPackedInput {
             k,
             mn,
             k_stride,
+            mn_stride,
             prefetch_panels: crate::knobs::TRACT_LAZY_PACK_PREFETCH_PANELS.get(),
         }))
     }
@@ -110,7 +116,8 @@ impl LazyPackedInput {
     fn source_at(&self, k: usize, mn: usize) -> TractResult<f32> {
         let dt = self.tensor.datum_type();
         let size = dt.size_of() as isize;
-        let at = self.byte_offset + (k as isize * self.k_stride + mn as isize) * size;
+        let at =
+            self.byte_offset + (k as isize * self.k_stride + mn as isize * self.mn_stride) * size;
         let bytes = &self.tensor.as_bytes()[at as usize..][..size as usize];
         Ok(match dt.unquantized() {
             DatumType::F16 => f16::from_le_bytes([bytes[0], bytes[1]]).to_f32(),
@@ -128,6 +135,7 @@ fn spans_allocation(
     k: usize,
     mn: usize,
     k_stride: isize,
+    mn_stride: isize,
 ) -> bool {
     if k == 0 || mn == 0 {
         return true;
@@ -138,7 +146,7 @@ fn spans_allocation(
         [0, mn as isize - 1].iter().all(|&im| {
             let off = ik
                 .checked_mul(k_stride)
-                .and_then(|o| o.checked_add(im))
+                .and_then(|o| o.checked_add(im.checked_mul(mn_stride)?))
                 .and_then(|o| o.checked_mul(elem))
                 .and_then(|o| o.checked_add(byte_offset));
             off.is_some_and(|off| off >= 0 && off + elem <= bytes)
@@ -166,13 +174,16 @@ impl MMMInputValue for LazyPackedInput {
         );
         let dt = self.tensor.datum_type();
         unsafe {
-            if (i + 1) * r <= self.mn {
+            let full = (i + 1) * r <= self.mn;
+            if full && self.mn_stride == 1 {
                 self.fill_full_panel(i, scratch);
             } else {
-                // The kernel computes on the padding lanes before their results are
-                // discarded; garbage there decodes to denormals and stalls the fp pipeline.
-                let layout = self.scratch_panel_buffer_layout().unwrap();
-                std::ptr::write_bytes(scratch, 0, layout.size());
+                if !full {
+                    // The kernel computes on the padding lanes before their results are
+                    // discarded; garbage there decodes to denormals and stalls the fp pipeline.
+                    let layout = self.scratch_panel_buffer_layout().unwrap();
+                    std::ptr::write_bytes(scratch, 0, layout.size());
+                }
                 let src = self.tensor.as_ptr_unchecked::<u8>().offset(self.byte_offset);
                 dispatch_copy!(PackedFormat::pack_t(dt)(
                     &self.format,
@@ -180,7 +191,7 @@ impl MMMInputValue for LazyPackedInput {
                     src as *const _,
                     self.mn,
                     self.k_stride,
-                    1,
+                    self.mn_stride,
                     0..self.k,
                     i * r..(i + 1) * r
                 ));
@@ -354,9 +365,20 @@ mod tests {
     }
 
     #[test]
-    fn non_contiguous_mn_is_not_lazy() {
-        let tensor = Tensor::zero::<f32>(&[64, 8]).unwrap();
+    fn k_contiguous_panels_match_eager_pack() {
+        if PACKS_K_CONTIGUOUS {
+            for r in [4, 5, 6, 16, 32] {
+                panels_match_eager(f32::datum_type(), r, &[70, 41], 1, 0);
+                panels_match_eager(f16::datum_type(), r, &[3, 70, 41], 2, 1);
+            }
+        }
+    }
+
+    #[test]
+    fn non_contiguous_source_is_not_lazy() {
+        let tensor = Arc::new(Tensor::zero::<f32>(&[64, 8, 2]).unwrap());
         let format = PackedFormat::new(f32::datum_type(), 8, 16);
-        assert!(LazyPackedInput::new(&format, Arc::new(tensor), 0, 1, 0).unwrap().is_none());
+        assert!(LazyPackedInput::new(&format, tensor.clone(), 0, 0, 1).unwrap().is_none());
+        assert!(LazyPackedInput::new(&format, tensor, 0, 1, 0).unwrap().is_none());
     }
 }
