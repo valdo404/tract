@@ -4,6 +4,7 @@ use std::ops::Deref;
 use tract_itertools::{izip, multiunzip};
 use tract_linalg::block_quant::PackedBlockQuantFormat;
 use tract_linalg::mmm::StoreAxis;
+use tract_linalg::strided_rows::StridedRows;
 
 use super::*;
 use crate::ops::cast::cast;
@@ -416,6 +417,10 @@ pub struct EinSumMatMul {
 /// The largest `m` for which B is packed panel by panel: each of its panels then serves a few
 /// tiles only, too few to pay for a trip of the packed operand to memory and back.
 const MAX_LAZY_B_M: i64 = 128;
+
+/// The largest `m` for which B is read in place by the kernels that can: past it, the tiles that
+/// read a panel again are enough to pay for a copy of it.
+const MAX_ROWS_B_M: i64 = 1024;
 
 /// Below this many items along an axis, tile padding costs more than a scattered store.
 const MIN_STORE_VECTOR: i64 = 16;
@@ -982,6 +987,19 @@ fn optimized_mat_mul(
         && input_facts[0].datum_type == DatumType::F32
         && impls[0].0.name() == "sme_mmm_f32_32x32";
 
+    // A kernel that reads the items of B one by one may read them where they are.
+    let rows_b = if let [(mmm, packing, None)] = &*impls
+        && input_facts[1].konst.is_none()
+        && input_facts[1].exotic_fact.is_none()
+        && input_facts[1].datum_type == DatumType::F32
+        && input_facts[1].shape[op.b_k() + 1..].iter().all(|dim| dim.is_one())
+        && op.m.as_i64().is_some_and(|m| m <= MAX_ROWS_B_M)
+    {
+        StridedRows::instead_of(&**mmm, *packing)
+    } else {
+        None
+    };
+
     let lazy_b = input_facts[1].konst.is_none()
         && input_facts[1].exotic_fact.is_none()
         && op.m.as_i64().is_some_and(|m| m <= MAX_LAZY_B_M);
@@ -1039,7 +1057,11 @@ fn optimized_mat_mul(
         OptMatMulPack {
             k_axis: op.b_k(),
             mn_axis: op.b_n(),
-            packers: impls.iter().map(|(mmm, p, _)| mmm.packings()[*p].1.clone()).collect(),
+            packers: if let Some((_, rows)) = rows_b {
+                vec![Box::new(rows)]
+            } else {
+                impls.iter().map(|(mmm, p, _)| mmm.packings()[*p].1.clone()).collect()
+            },
             mode_picker: mode_picker.clone(),
             lazy_min_bytes: if lazy_b {
                 crate::ops::matmul::pack::TRACT_LAZY_PACK_MIN_BYTES.get()
@@ -1082,9 +1104,12 @@ fn optimized_mat_mul(
     if strided_a {
         packings[0] = 1;
     }
+    if let Some((packing, _)) = rows_b {
+        packings[0] = packing;
+    }
     let outputs = mmms.iter().map(|mmm| unsafe { mmm.c_view(op.c_m(), op.c_n()) }).collect();
     let trivial_packing = mmms.len() == 1
-        && (packings[0] == 0 || strided_a)
+        && (packings[0] == 0 || strided_a || rows_b.is_some())
         && extractor[0].is_none()
         && input_facts[0].exotic_fact.is_none();
     let opt = OptMatMul::new(
