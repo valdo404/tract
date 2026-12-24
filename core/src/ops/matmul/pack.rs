@@ -7,6 +7,7 @@ use tract_linalg::block_quant::{
 use tract_linalg::lazy_pack::LazyPackedInput;
 use tract_linalg::mmm::{EagerPackedInput, MMMInputFormat, MMMInputValue, PackedMatrixStorage};
 use tract_linalg::pack::PackedFormat;
+use tract_linalg::strided_rows::StridedRows;
 
 use super::ModePicker;
 
@@ -295,6 +296,27 @@ impl OptMatMulPack {
                 }
                 values
             };
+            let stores = PackedMatrixStorage::new_batched(&output_shape, values)
+                .into_tensor(input.datum_type());
+            return Ok(tvec!(stores.into_tvalue()));
+        }
+        if let Some(rows) = packer.downcast_ref::<StridedRows>() {
+            let arc = input.as_arc_tensor().cloned().context("Input is not a shared tensor")?;
+            let mut bc_shape: TVec<usize> = input.shape().into();
+            bc_shape[self.k_axis] = 1;
+            bc_shape[self.mn_axis] = 1;
+            let values = indices(&*bc_shape)
+                .into_iter()
+                .map(|coord| {
+                    let offset: isize = tract_itertools::izip!(coord.slice(), input.strides())
+                        .map(|(x, stride)| *x as isize * stride)
+                        .sum();
+                    let offset = offset as usize * input.datum_type().size_of();
+                    let rows =
+                        rows.rows_from_arc(arc.clone(), offset, self.k_axis, self.mn_axis)?;
+                    Ok(Box::new(rows) as Box<dyn MMMInputValue>)
+                })
+                .collect::<TractResult<TVec<_>>>()?;
             let stores = PackedMatrixStorage::new_batched(&output_shape, values)
                 .into_tensor(input.datum_type());
             return Ok(tvec!(stores.into_tvalue()));

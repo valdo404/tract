@@ -67,3 +67,4 @@ pub mod weights;
 pub mod half_slice;
 pub mod lazy_pack;
 pub mod strided_panel;
+pub mod strided_rows;
