@@ -34,8 +34,13 @@ use crate::ops::cnn::pools::{ConcretePoolGeometry, PoolGeometry, PoolSpec};
 use crate::ops::matmul::optimized::{OptMatMul, ProtoFusedSpec};
 use crate::ops::nn::{BaseDataShape, DataFormat, DataShape};
 
-use tract_linalg::mmm::{MMMInputFormat, MatMatMul, Query};
+use tract_linalg::mmm::{MMMInputFormat, MatMatMul, Query, StoreAxis};
 use tract_linalg::pack::{PackedFormat, PackedI8K4};
+
+/// The fewest output points and channels for a lazy im2col to be the A operand of its matmul,
+/// see [`Conv::reads_input_as_a`].
+const MIN_POINTS_AS_M: i64 = 16;
+const MIN_CHANNELS_AS_N: usize = 4;
 
 /// Convolution of `input` by `kernel`, plus `bias`. Quantized convolutions take six more
 /// inputs: the zero points and scales of the input, the kernel and the output.
@@ -184,6 +189,7 @@ impl Conv {
         name: &str,
         bias: OutletId,
         c_group_axis: usize,
+        channels_as_n: bool,
     ) -> TractResult<(ProtoFusedSpec, OutletId)> {
         use tract_linalg::BinOp::Add;
         let fact = model.outlet_fact(bias)?;
@@ -197,8 +203,12 @@ impl Conv {
                 0,
                 self.group,
             )?[0];
-            let pfs =
-                ProtoFusedSpec::BinPerRow(2, Add, MapOutputAxisToInput(tvec!((c_group_axis, 0))));
+            let mapping = MapOutputAxisToInput(tvec!((c_group_axis, 0)));
+            let pfs = if channels_as_n {
+                ProtoFusedSpec::BinPerCol(2, Add, mapping)
+            } else {
+                ProtoFusedSpec::BinPerRow(2, Add, mapping)
+            };
             Ok((pfs, bias))
         }
     }
@@ -327,6 +337,7 @@ impl Conv {
             k,
             c_axis,
             h_axis,
+            false,
         )?;
 
         let wire = qmm::compensate_zero_points(
@@ -416,6 +427,7 @@ impl Conv {
                 k.to_usize().unwrap(),
                 c_axis,
                 h_axis,
+                false,
             )
             .context("in wire_opt_matmul")?;
 
@@ -490,7 +502,14 @@ impl Conv {
         let mut x_fact = model.outlet_fact(x)?.clone();
         let w_fact = model.outlet_fact(kernel)?.clone();
         let (geo, m, k, n) = self.compute_geo(&x_fact)?;
-        let (mmm, packing) = self.choose_impl(&x_fact, &w_fact, m, k, &n)?;
+        let input_as_a = self.reads_input_as_a(&x_fact, &w_fact, m, &n);
+        let (mmm, packing) = if input_as_a {
+            self.choose_impl(&x_fact, &w_fact, n.to_usize()?, k, &m.to_dim())?
+        } else {
+            self.choose_impl(&x_fact, &w_fact, m, k, &n)?
+        };
+        let (a_format, b_format) = &mmm.packings()[packing];
+        let input_format = if input_as_a { a_format } else { b_format }.clone();
         debug!("{name} as lazy_im2col: m={m} k={k} n={n} {mmm:?}");
         let input_shape = x_fact.shape.as_concrete().unwrap().to_vec();
         let mut geo = geo.to_concrete(&input_shape)?.into_owned();
@@ -498,7 +517,7 @@ impl Conv {
         let padding = self.pool_spec.computed_padding(input_shape.hw_dims());
         let padded = padding.iter().any(|axis| axis.pad_before != 0 || axis.pad_after != 0);
         let taps = geo.patch.standard_layout_data_field.len();
-        let r = mmm.packings()[packing].1.r();
+        let r = input_format.r();
         // x86 and Apple cores gain from the unpadded read even on aliasing planes.
         let aliasing =
             !cfg!(any(target_arch = "x86", target_arch = "x86_64", target_vendor = "apple"))
@@ -555,14 +574,10 @@ impl Conv {
             .collect();
         let group_stride_bytes = (ci_per_group * c_stride) as isize * size_of_b;
         let (mmm_output_shape, c_axis, h_axis) = self.mmm_output_shape(&geo.output_shape)?;
-        let packer = mmm.packings()[packing]
-            .1
+        let packer = input_format
             .downcast_ref::<PackedFormat>()
             .with_context(|| {
-                format_err!(
-                    "Quand Im2Col expects regular packed format, got {:?}",
-                    mmm.packings()[packing].1
-                )
+                format_err!("Quand Im2Col expects regular packed format, got {input_format:?}")
             })?
             .clone();
         let axis_tap_masks = axis_tap_masks.unwrap_or_default();
@@ -603,11 +618,25 @@ impl Conv {
             k,
             c_axis,
             h_axis,
+            input_as_a,
         )?;
 
         let wire = self.wire_remove_group(model, name, &wire, &mmm_output_shape, c_axis)?;
         let wire = self.wire_rm_n_if_needed(model, name, &wire)?;
         Self::wire_geo_reshape(model, name, &wire, &geo.output_shape)
+    }
+
+    /// Whether a lazy im2col is better used as the A operand, the weights as B: when the kernels
+    /// store vectors along m only and the output is contiguous along its spatial axes.
+    fn reads_input_as_a(&self, x: &TypedFact, w: &TypedFact, m: usize, n: &TDim) -> bool {
+        let dt = x.datum_type;
+        dt.is_float()
+            && w.datum_type == dt
+            && !w.is_exotic()
+            && !self.pool_spec.data_format.c_is_last()
+            && tract_linalg::MmmDispatch::native().vector_store_axis(dt) == Some(StoreAxis::M)
+            && m >= MIN_CHANNELS_AS_N
+            && n.as_i64().is_some_and(|n| n >= MIN_POINTS_AS_M)
     }
 
     #[allow(clippy::type_complexity)]
@@ -679,35 +708,39 @@ impl Conv {
         c_datum_type: DatumType,
         mmm_output_shape: ShapeFact,
         k: usize,
-        c_m_axis: usize,
-        c_n_axis: usize,
+        c_axis: usize,
+        h_axis: usize,
+        input_as_a: bool,
     ) -> TractResult<TVec<OutletId>> {
         ensure!(model.outlet_fact(bias)?.datum_type == mmm.internal_type());
-        let a_pack = &mmm.packings()[packing].0;
+        let (a_pack, b_pack) = &mmm.packings()[packing];
+        let ker_pack = if input_as_a { b_pack } else { a_pack };
         let packed_ker = self
-            .wire_pack_g_o_ihw(model, name, &**a_pack, g_o_ihw)
+            .wire_pack_g_o_ihw(model, name, &**ker_pack, g_o_ihw)
             .context("in kernel_as_packed_as")?;
-        let (mut c_to_a_axis_mapping, mut c_to_b_axis_mapping) = (tvec!(), tvec!());
-
-        c_to_a_axis_mapping.push((c_m_axis - 1, 0)); // Group
-        c_to_b_axis_mapping.push((0, 0)); // Batch
-        c_to_b_axis_mapping.push((c_m_axis - 1, 1)); // Group
+        let g_axis = c_axis - 1;
+        let c_to_ker = MapOutputAxisToInput(tvec!((g_axis, 0)));
+        let c_to_input = MapOutputAxisToInput(tvec!((0, 0), (g_axis, 1)));
+        let (input_operand, ker_operand) = (MatMulOperand::Input(0), MatMulOperand::Input(1));
+        let (c_to_a, c_to_b, a, b) = if input_as_a {
+            (c_to_input, c_to_ker, input_operand, ker_operand)
+        } else {
+            (c_to_ker, c_to_input, ker_operand, input_operand)
+        };
+        let (c_m_axis, c_n_axis) = if input_as_a { (h_axis, c_axis) } else { (c_axis, h_axis) };
 
         let geo = AddMatMulGeometry {
             k: k.to_dim(),
-            c_to_a_axis_mapping: MapOutputAxisToInput(c_to_a_axis_mapping),
-            c_to_b_axis_mapping: MapOutputAxisToInput(c_to_b_axis_mapping),
+            c_to_a_axis_mapping: c_to_a,
+            c_to_b_axis_mapping: c_to_b,
         };
-        let mut ops: Vec<ProtoFusedSpec> = vec![ProtoFusedSpec::AddMatMul {
-            geo,
-            a: MatMulOperand::Input(1),
-            b: MatMulOperand::Input(0),
-            packings: vec![(packing, None)],
-        }];
+        let mut ops: Vec<ProtoFusedSpec> =
+            vec![ProtoFusedSpec::AddMatMul { geo, a, b, packings: vec![(packing, None)] }];
         let mut wires: TVec<OutletId> = tvec!(input, packed_ker);
         let bias_fact = model.outlet_fact(bias)?;
         if bias_fact.konst.is_none() || !bias_fact.konst.as_ref().unwrap().is_all_zero()? {
-            let (fused, bias) = self.wire_bias_as_non_linear(model, name, bias, c_m_axis - 1)?;
+            let (fused, bias) =
+                self.wire_bias_as_non_linear(model, name, bias, g_axis, input_as_a)?;
             wires.push(bias);
             ops.push(fused);
         }
@@ -1628,10 +1661,11 @@ fn axis_tap_masks(patch: &Patch) -> Vec<Vec<u64>> {
 }
 
 /// Whether at most a quarter of the `r`-wide panels over the output points of `axis_tap_masks`
-/// have a point with a tap outside the input. Border panels take a checked gather, so a small
-/// feature map, all border, gathers faster from a padded copy, which is cheap at that size.
+/// have a point with a tap outside the input, or half of them where panels are wide enough to
+/// be gathered run by run. Border panels take a checked gather, so a small feature map, all
+/// border, gathers faster from a padded copy, which is cheap at that size.
 fn mostly_interior(axis_tap_masks: &[Vec<u64>], taps: usize, r: usize) -> bool {
-    use crate::ops::cnn::conv::lazy_im2col::point_tap_masks;
+    use crate::ops::cnn::conv::lazy_im2col::{MIN_POINTS_BY_RUNS, point_tap_masks};
     let points: usize = axis_tap_masks.iter().map(|axis| axis.len()).product();
     let mut masks = vec![0u64; r];
     let panels = points.div_ceil(r);
@@ -1641,7 +1675,7 @@ fn mostly_interior(axis_tap_masks: &[Vec<u64>], taps: usize, r: usize) -> bool {
             point_tap_masks(axis_tap_masks, taps, range.clone(), &mut masks[..range.len()])
         })
         .count();
-    border * 4 <= panels
+    border * if r >= MIN_POINTS_BY_RUNS { 2 } else { 4 } <= panels
 }
 
 /// Whether a stride-1 lazy im2col gathering `channels` channel planes `plane_bytes` apart straight
@@ -2019,6 +2053,8 @@ mod test {
             check_padded_lazy(half, true, (4, 24, 256), 6, (3, 3), pad1(), 1, 1, 2)?;
             check_padded_lazy(half, true, (8, 24, 256), 4, (3, 3), asym(), 1, 1, 1)?;
             check_padded_lazy(half, true, (2, 64, 256), 3, (7, 7), SameUpper, 1, 1, 1)?;
+            check_padded_lazy(half, true, (16, 24, 256), 32, (3, 3), asym(), 1, 1, 1)?;
+            check_padded_lazy(half, false, (16, 40, 40), 32, (3, 3), pad1(), 1, 1, 2)?;
             check_padded_lazy(half, false, (5, 20, 20), 7, (3, 3), SameUpper, 1, 1, 1)?;
             check_padded_lazy(half, false, (4, 15, 17), 6, (3, 3), pad1(), 2, 1, 1)?;
             check_padded_lazy(half, false, (4, 12, 9), 6, (3, 3), pad1(), 1, 1, 2)?;
