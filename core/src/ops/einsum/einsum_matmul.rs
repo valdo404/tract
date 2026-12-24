@@ -413,6 +413,10 @@ pub struct EinSumMatMul {
     pub n: TDim,
 }
 
+/// The largest `m` for which B is packed panel by panel: each of its panels then serves a few
+/// tiles only, too few to pay for a trip of the packed operand to memory and back.
+const MAX_LAZY_B_M: i64 = 128;
+
 /// Below this many items along an axis, tile padding costs more than a scattered store.
 const MIN_STORE_VECTOR: i64 = 16;
 
@@ -978,6 +982,10 @@ fn optimized_mat_mul(
         && input_facts[0].datum_type == DatumType::F32
         && impls[0].0.name() == "sme_mmm_f32_32x32";
 
+    let lazy_b = input_facts[1].konst.is_none()
+        && input_facts[1].exotic_fact.is_none()
+        && op.m.as_i64().is_some_and(|m| m <= MAX_LAZY_B_M);
+
     let pack_a: Box<dyn TypedOp> = if input_facts[0].konst.is_some() {
         if let Some(packed_format) = left_pack.downcast_ref::<PackedBlockQuantFormat>().cloned() {
             Box::new(OptSimpleMatMulPack {
@@ -1017,7 +1025,7 @@ fn optimized_mat_mul(
             mode_picker: mode_picker.clone(),
             k_axis: op.a_k(),
             mn_axis: op.a_m(),
-            lazy_min_bytes: if impls.iter().all(|(_, _, pe)| pe.is_none()) {
+            lazy_min_bytes: if !lazy_b && impls.iter().all(|(_, _, pe)| pe.is_none()) {
                 crate::ops::matmul::pack::TRACT_LAZY_PACK_MIN_BYTES.get()
             } else {
                 usize::MAX
@@ -1033,7 +1041,11 @@ fn optimized_mat_mul(
             mn_axis: op.b_n(),
             packers: impls.iter().map(|(mmm, p, _)| mmm.packings()[*p].1.clone()).collect(),
             mode_picker: mode_picker.clone(),
-            lazy_min_bytes: usize::MAX,
+            lazy_min_bytes: if lazy_b {
+                crate::ops::matmul::pack::TRACT_LAZY_PACK_MIN_BYTES.get()
+            } else {
+                usize::MAX
+            },
         },
         &[taps[1]],
     )?[0];
