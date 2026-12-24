@@ -12,6 +12,13 @@ use tract_data::internal::{Tensor, TensorView, TensorViewMut, TractResult, ensur
 
 use crate::BinFn;
 
+#[cfg(feature = "multithread-mm")]
+mod launch;
+#[cfg(feature = "multithread-mm")]
+pub(crate) use launch::run_indexed;
+#[cfg(feature = "multithread-mm")]
+use launch::run_parts;
+
 #[derive(Debug, Clone, Default)]
 pub enum Executor {
     #[default]
@@ -184,18 +191,11 @@ pub fn jobs_fill_executor(count: usize) -> bool {
 pub fn par_jobs(count: usize, f: impl Fn(usize) -> TractResult<()> + Sync) -> TractResult<()> {
     #[cfg(feature = "multithread-mm")]
     {
-        use rayon::prelude::*;
-        let run = || {
-            (0..count)
-                .into_par_iter()
-                .try_for_each(|job| multithread_tract_scope(Executor::SingleThread, || f(job)))
-        };
-        match current_tract_executor() {
-            Executor::SingleThread => (),
-            Executor::MultiThread(pool) => return pool.install(run),
-            Executor::RayonGlobal => return run(),
-        }
+        run_indexed(&current_tract_executor(), count, |job| {
+            multithread_tract_scope(Executor::SingleThread, || f(job))
+        })
     }
+    #[cfg(not(feature = "multithread-mm"))]
     (0..count).try_for_each(f)
 }
 
@@ -235,7 +235,6 @@ pub fn par_chunks_mut<T: Send>(
 ) -> TractResult<()> {
     #[cfg(feature = "multithread-mm")]
     {
-        use rayon::prelude::*;
         debug_assert!(row_len >= 1 && out.len() % row_len == 0);
         let n_rows = out.len() / row_len;
         // Checked before the executor lock. Hundreds of nodes sit under the threshold.
@@ -252,18 +251,12 @@ pub fn par_chunks_mut<T: Send>(
             return f(0, out);
         }
         let chunk_rows = n_rows.div_ceil(n_chunks);
-        let run = |out: &mut [T]| -> TractResult<()> {
-            out.par_chunks_mut(chunk_rows * row_len)
-                .enumerate()
-                .try_for_each(|(i, chunk)| f(i * chunk_rows, chunk))
-        };
         match current_tract_executor() {
-            Executor::MultiThread(pool) if pool.current_num_threads() > 1 => {
-                pool.install(|| run(out))
-            }
-            Executor::RayonGlobal => run(out),
-            // SingleThread, or a one-thread MultiThread pool, runs inline serially.
-            _ => f(0, out),
+            Executor::SingleThread => f(0, out),
+            Executor::MultiThread(pool) if pool.current_num_threads() <= 1 => f(0, out),
+            executor => run_parts(&executor, out.chunks_mut(chunk_rows * row_len), |i, chunk| {
+                f(i * chunk_rows, chunk)
+            }),
         }
     }
     #[cfg(not(feature = "multithread-mm"))]
@@ -337,7 +330,6 @@ pub fn par_bin(
 
     #[cfg(feature = "multithread-mm")]
     {
-        use rayon::prelude::*;
         let dt = a.datum_type();
         let a_item = dt.size_of();
         let b_item = b.datum_type().size_of();
@@ -378,20 +370,12 @@ pub fn par_bin(
                 if n_blocks * per_block > 1 {
                     a.try_as_plain_ram_mut()?;
                     let a_bytes = a.as_bytes_mut();
-                    let run = |a_bytes: &mut [u8]| {
-                        a_bytes.par_chunks_mut(period * a_item).enumerate().try_for_each(
-                            |(block, block_bytes)| {
-                                block_bytes
-                                    .par_chunks_mut(chunk * a_item)
-                                    .enumerate()
-                                    .try_for_each(|(i, part)| call(block, i * chunk, part))
-                            },
-                        )
-                    };
-                    return match executor {
-                        Executor::MultiThread(pool) => pool.install(|| run(a_bytes)),
-                        _ => run(a_bytes),
-                    };
+                    let parts = a_bytes
+                        .chunks_mut(period * a_item)
+                        .flat_map(|block| block.chunks_mut(chunk * a_item));
+                    return run_parts(&executor, parts, |ix, part| {
+                        call(ix / per_block, ix % per_block * chunk, part)
+                    });
                 }
             }
         }
@@ -565,7 +549,6 @@ pub fn par_bin_chain(steps: &[BinChainStep], a: &mut Tensor) -> TractResult<()> 
 
     #[cfg(feature = "multithread-mm")]
     {
-        use rayon::prelude::*;
         let n_chunks = a_len / chunk;
         if a_len >= current_threading_element_threshold() && n_chunks > 1 {
             let executor = current_tract_executor();
@@ -576,20 +559,13 @@ pub fn par_bin_chain(steps: &[BinChainStep], a: &mut Tensor) -> TractResult<()> 
             };
             if nth > 1 {
                 let per_worker = n_chunks.div_ceil(nth);
-                let run = |a_bytes: &mut [u8]| {
-                    a_bytes.par_chunks_mut(per_worker * chunk_bytes).enumerate().try_for_each(
-                        |(w, worker)| {
-                            worker
-                                .chunks_mut(chunk_bytes)
-                                .enumerate()
-                                .try_for_each(|(i, c)| call(w * per_worker + i, c))
-                        },
-                    )
-                };
-                return match executor {
-                    Executor::MultiThread(pool) => pool.install(|| run(a_bytes)),
-                    _ => run(a_bytes),
-                };
+                let parts = a_bytes.chunks_mut(per_worker * chunk_bytes);
+                return run_parts(&executor, parts, |w, worker| {
+                    worker
+                        .chunks_mut(chunk_bytes)
+                        .enumerate()
+                        .try_for_each(|(i, c)| call(w * per_worker + i, c))
+                });
             }
         }
     }
