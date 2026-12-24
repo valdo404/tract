@@ -1,6 +1,6 @@
 use crate::internal::*;
 use crate::ops::binary::TypedBinOp;
-use crate::ops::cast::par_half_cast;
+use crate::ops::cast::par_float_cast;
 use crate::ops::math::Sub;
 use crate::ops::nn::{Reduce, Reducer, RmsNorm};
 use tract_itertools::Itertools;
@@ -52,7 +52,7 @@ impl EvalOp for GroupNorm {
         let shape = input.shape().to_vec();
         let x = if in_dt == f32::datum_type() {
             input.into_tensor()
-        } else if let Some(x) = par_half_cast(&input, f32::datum_type())? {
+        } else if let Some(x) = par_float_cast(&input, f32::datum_type())? {
             x
         } else {
             input.cast_to::<f32>()?.into_owned()
@@ -85,7 +85,7 @@ impl EvalOp for GroupNorm {
         let y = x.into_shape(&permuted_shape)?.permute_axes(&inverse)?;
         let y = if in_dt == f32::datum_type() {
             y
-        } else if let Some(y) = par_half_cast(&y, in_dt)? {
+        } else if let Some(y) = par_float_cast(&y, in_dt)? {
             y
         } else {
             y.cast_to_dt(in_dt)?.into_owned()
