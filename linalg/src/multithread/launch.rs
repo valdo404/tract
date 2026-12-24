@@ -164,7 +164,7 @@ pub(crate) fn run_indexed(
     match executor {
         Executor::SingleThread => (0..count).try_for_each(f),
         Executor::MultiThread(pool) => run_on_pool(pool, count, &f),
-        Executor::RayonGlobal => (0..count).into_par_iter().try_for_each(|ix| f(ix)),
+        Executor::RayonGlobal => (0..count).into_par_iter().try_for_each(&f),
     }
 }
 
