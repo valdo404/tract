@@ -115,6 +115,10 @@ impl MMMInputFormat for PackedFormat {
         self.len(k, mn) * self.dt.size_of()
     }
 
+    fn k_stride_bytes(&self) -> Option<usize> {
+        Some(self.r * self.dt.size_of())
+    }
+
     fn extract_at_mn_f16(
         &self,
         data: &EagerPackedInput,

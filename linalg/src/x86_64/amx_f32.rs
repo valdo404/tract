@@ -182,6 +182,9 @@ impl MMMInputFormat for PackedBf16Pieces {
     fn mem_size(&self, k: TDim, mn: TDim) -> TDim {
         mn.divceil(R) * k.divceil(K_TILE) * BLOCK
     }
+    fn k_stride_bytes(&self) -> Option<usize> {
+        Some(BLOCK)
+    }
     fn extract_at_mn_f16(&self, _: &EagerPackedInput, _: usize, _: &mut [f16]) -> TractResult<()> {
         bail!("no f16 extract")
     }

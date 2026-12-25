@@ -4,6 +4,7 @@ use dyn_hash::DynHash;
 use std::alloc::Layout;
 use std::fmt::{Debug, Display};
 use std::hash::Hash;
+use std::ops::Range;
 use std::sync::Arc;
 use tract_data::dyn_eq::DynEq;
 use tract_data::internal::*;
@@ -47,6 +48,11 @@ pub trait MMMInputFormat:
         if self.dyn_eq(other) { Some(other) } else { None }
     }
     fn mem_size(&self, k: TDim, mn: TDim) -> TDim;
+    /// Bytes a panel spends on each [`Self::k_alignment`] values of k, if they follow one another
+    /// so that a panel may be read from any of them on.
+    fn k_stride_bytes(&self) -> Option<usize> {
+        None
+    }
     fn extract_at_mn_f16(
         &self,
         data: &EagerPackedInput,
@@ -78,6 +84,14 @@ pub trait MMMInputValue:
     fn mn(&self) -> usize;
     fn k(&self) -> usize;
     fn exotic_fact(&self) -> &dyn ExoticFact;
+    /// The address of the first panel and the bytes from each to the next, if all are in memory.
+    fn eager_panels(&self) -> Option<(*const u8, usize)> {
+        None
+    }
+    /// The same panels over `k` only, which starts at a multiple of the format's alignment.
+    fn k_part(&self, _k: Range<usize>) -> Option<Box<dyn MMMInputValue>> {
+        None
+    }
 
     fn extract_at_mn_f16(&self, mn: usize, slice: &mut [f16]) -> TractResult<()>;
     fn extract_at_mn_f32(&self, mn: usize, slice: &mut [f32]) -> TractResult<()>;
@@ -141,6 +155,16 @@ impl MMMInputValue for EagerPackedInput {
     fn exotic_fact(&self) -> &dyn ExoticFact {
         &self.fact
     }
+    fn eager_panels(&self) -> Option<(*const u8, usize)> {
+        Some((self.packed.as_ptr(), self.panel_bytes))
+    }
+    fn k_part(&self, k: Range<usize>) -> Option<Box<dyn MMMInputValue>> {
+        let format = &self.fact.format;
+        let stride = format.k_stride_bytes()?;
+        debug_assert!(k.start.is_multiple_of(format.k_alignment()) && k.end <= self.k());
+        let offset = k.start / format.k_alignment() * stride;
+        Some(Box::new(EagerPackedPart { whole: self.clone(), k, offset }))
+    }
     fn extract_at_mn_f16(&self, mn: usize, slice: &mut [f16]) -> TractResult<()> {
         ensure!(slice.len() == self.k());
         ensure!(mn < self.mn());
@@ -162,6 +186,52 @@ impl Display for EagerPackedInput {
 impl Debug for EagerPackedInput {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         <Self as Display>::fmt(self, f)
+    }
+}
+
+/// Eager panels over a range of k.
+#[derive(Clone, Hash, PartialEq, Eq, Debug)]
+struct EagerPackedPart {
+    whole: EagerPackedInput,
+    k: Range<usize>,
+    /// Bytes from the start of a panel to that of the range.
+    offset: usize,
+}
+
+impl MMMInputValue for EagerPackedPart {
+    fn scratch_panel_buffer_layout(&self) -> Option<Layout> {
+        None
+    }
+    fn panel_bytes(&self, i: usize, buffer: Option<*mut u8>) -> TractResult<*const u8> {
+        Ok(self.whole.panel_bytes(i, buffer)?.wrapping_add(self.offset))
+    }
+    fn k(&self) -> usize {
+        self.k.len()
+    }
+    fn mn(&self) -> usize {
+        self.whole.mn
+    }
+    fn format(&self) -> &dyn MMMInputFormat {
+        self.whole.format()
+    }
+    fn exotic_fact(&self) -> &dyn ExoticFact {
+        self.whole.exotic_fact()
+    }
+    fn eager_panels(&self) -> Option<(*const u8, usize)> {
+        let (base, stride) = self.whole.eager_panels()?;
+        Some((base.wrapping_add(self.offset), stride))
+    }
+    fn extract_at_mn_f16(&self, _mn: usize, _slice: &mut [f16]) -> TractResult<()> {
+        bail!("no extraction from a part of a packed input")
+    }
+    fn extract_at_mn_f32(&self, _mn: usize, _slice: &mut [f32]) -> TractResult<()> {
+        bail!("no extraction from a part of a packed input")
+    }
+}
+
+impl Display for EagerPackedPart {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} over k={:?}", self.whole, self.k)
     }
 }
 

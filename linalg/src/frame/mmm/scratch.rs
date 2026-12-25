@@ -1,4 +1,4 @@
-use super::{EagerPackedInput, FusedKerSpec, FusedSpec, MatMatMulKer, OutputStore, OutputStoreKer};
+use super::{FusedKerSpec, FusedSpec, MatMatMulKer, OutputStore, OutputStoreKer};
 use crate::{BinOp, LADatum};
 use downcast_rs::{Downcast, impl_downcast};
 use std::cell::RefCell;
@@ -78,6 +78,8 @@ pub struct ScratchSpaceImpl<TI: LADatum> {
     remnant_right: usize,
     /// `k` of the first `AddMatMul`, 0 if there is none.
     pub(super) matmul_k: usize,
+    /// Bytes an item of its packed operands takes.
+    pub(super) matmul_item_bytes: usize,
     /// Whether the last `AddMatMul` whose operands differ in eagerness has an eager `a`.
     pub(super) prefer_col_outer: bool,
     /// Whether an `AddMatMul` takes `a` through a [`super::PanelExtractInput`]. The
@@ -194,6 +196,7 @@ impl<TI: LADatum> ScratchSpaceImpl<TI> {
         self.valid_right_tiles = n / ker.nr();
         self.remnant_right = n % ker.nr();
         self.matmul_k = 0;
+        self.matmul_item_bytes = TI::datum_type().size_of();
         self.prefer_col_outer = false;
         self.extracts_a = false;
         self.simple = None;
@@ -317,6 +320,7 @@ impl<TI: LADatum> ScratchSpaceImpl<TI> {
                     let k = a.k();
                     if !seen_matmul {
                         self.matmul_k = k;
+                        self.matmul_item_bytes = super::item_bytes::<TI>(a.format(), b.format());
                         seen_matmul = true;
                     }
                     if let Some(col) = spec.prefer_col_outer() {
@@ -337,20 +341,17 @@ impl<TI: LADatum> ScratchSpaceImpl<TI> {
                         // panels than `m` and `n` call for: keep it out of the kernel.
                         continue;
                     }
-                    let eager = match (
-                        a.downcast_ref::<EagerPackedInput>(),
-                        b.downcast_ref::<EagerPackedInput>(),
-                    ) {
-                        (Some(ea), Some(eb)) => Some(EagerPanels {
-                            a_base: ea.packed.as_ptr() as usize,
-                            b_base: eb.packed.as_ptr() as usize,
-                            a_panel_bytes: ea.panel_bytes,
-                            b_panel_bytes: eb.panel_bytes,
+                    let eager = a.eager_panels().zip(b.eager_panels()).map(|(ea, eb)| {
+                        let ((a_base, a_panel_bytes), (b_base, b_panel_bytes)) = (ea, eb);
+                        EagerPanels {
+                            a_base: a_base as usize,
+                            b_base: b_base as usize,
+                            a_panel_bytes,
+                            b_panel_bytes,
                             k,
                             packing: *packing,
-                        }),
-                        _ => None,
-                    };
+                        }
+                    });
                     let mut ld = ld(ix, self.ker_specs.len(), offset);
                     ld.eager = eager;
                     offset += std::mem::size_of::<AddMatMulTemp>();
@@ -761,7 +762,23 @@ impl<TI: LADatum> ScratchSpaceImpl<TI> {
                         let tmp_d_tile =
                             std::slice::from_raw_parts_mut(loc as *mut TI, ker.mr() * ker.nr());
                         tmp_d_tile.iter_mut().for_each(|t| *t = TI::zero());
-                        for r in 0..m_remnant as isize {
+                        let item = std::mem::size_of::<TI>();
+                        let last = (m_remnant - 1) as isize * row_byte_stride
+                            + (n_remnant - 1) as isize * col_byte_stride;
+                        let by_col = store.datum_type == TI::datum_type()
+                            && row_byte_stride == item as isize
+                            && col_byte_stride > 0
+                            && tile_offset + last < (store.item_size * store.item_count) as isize;
+                        if by_col {
+                            for (c, col) in
+                                tmp_d_tile.chunks_exact_mut(ker.mr()).take(n_remnant).enumerate()
+                            {
+                                let from = tile_ptr.offset(c as isize * col_byte_stride);
+                                col.as_mut_ptr()
+                                    .copy_from_nonoverlapping(from as *const TI, m_remnant);
+                            }
+                        }
+                        for r in 0..if by_col { 0 } else { m_remnant as isize } {
                             for c in 0..n_remnant as isize {
                                 let inner_offset = c * col_byte_stride + r * row_byte_stride;
                                 if inner_offset + tile_offset
