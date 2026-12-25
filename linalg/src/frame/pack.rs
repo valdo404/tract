@@ -6,7 +6,8 @@ use std::sync::Arc;
 use tract_data::internal::*;
 
 use crate::mmm::{
-    EagerPackedInput, MMMInputFormat, MMMInputValue, PackedExoticFact, PackedMatrixStorage,
+    EagerPackedInput, FromPlain, MMMInputFormat, MMMInputValue, PackedExoticFact,
+    PackedMatrixStorage,
 };
 
 use crate::WeightType;
@@ -1353,6 +1354,17 @@ impl std::fmt::Display for PackedI8K4 {
         write!(f, "I8K4[{}]", self.r)
     }
 }
+/// Four rows of `R` items, as `R` groups of four.
+unsafe fn interleave_rows<const R: usize>(from: *const u8, to: *mut u8) {
+    unsafe {
+        let from = &*(from as *const [[u8; R]; 4]);
+        let to = &mut *(to as *mut [[u8; 4]; R]);
+        for (ix, to) in to.iter_mut().enumerate() {
+            *to = [from[0][ix], from[1][ix], from[2][ix], from[3][ix]];
+        }
+    }
+}
+
 impl MMMInputFormat for PackedI8K4 {
     fn prepare_tensor(&self, t: &Tensor, k_axis: usize, mn_axis: usize) -> TractResult<Tensor> {
         Ok(PackedMatrixStorage::new(self.prepare_one(t, k_axis, mn_axis)?)
@@ -1383,6 +1395,18 @@ impl MMMInputFormat for PackedI8K4 {
     }
     fn mem_size(&self, k: TDim, mn: TDim) -> TDim {
         mn.divceil(self.r) * self.panel(k.to_usize().unwrap_or(0))
+    }
+    fn k_stride_bytes(&self) -> Option<usize> {
+        Some(4 * self.r)
+    }
+    fn from_plain(&self) -> Option<FromPlain> {
+        let convert = match self.r {
+            8 => interleave_rows::<8>,
+            16 => interleave_rows::<16>,
+            32 => interleave_rows::<32>,
+            _ => return None,
+        };
+        Some(FromPlain { plain: PackedFormat::new(i8::datum_type(), self.r, self.align), convert })
     }
     fn extract_at_mn_f16(&self, _: &EagerPackedInput, _: usize, _: &mut [f16]) -> TractResult<()> {
         bail!("no f16 extract")
@@ -2166,6 +2190,24 @@ mod test {
             buf
         }
 
+        // Plain panels, converted four values of k at a time.
+        fn converted_bytes(&self) -> Option<Vec<i8>> {
+            let format = super::PackedI8K4::new(self.r);
+            let convert = super::MMMInputFormat::from_plain(&format)?.convert;
+            let logical = self.logical();
+            let mut bytes = vec![0i8; format.len(self.k, self.mn)];
+            for (block, to) in bytes.chunks_exact_mut(4 * self.r).enumerate() {
+                let blocks = self.k.div_ceil(4);
+                let (panel, block) = (block / blocks, block % blocks);
+                let plain: Vec<i8> = (0..4 * self.r)
+                    .map(|i| [block * 4 + i / self.r, panel * self.r + i % self.r])
+                    .map(|at| logical.get(at).copied().unwrap_or(0))
+                    .collect();
+                unsafe { convert(plain.as_ptr() as *const u8, to.as_mut_ptr() as *mut u8) };
+            }
+            Some(bytes)
+        }
+
         fn check(&self) {
             let reference = self.reference();
             assert_eq!(
@@ -2178,6 +2220,9 @@ mod test {
                 reference,
                 "write_with_k_outer disagrees with reference for {self:?}"
             );
+            if let Some(converted) = self.converted_bytes() {
+                assert_eq!(converted, reference, "from_plain disagrees for {self:?}");
+            }
         }
     }
 
