@@ -10,6 +10,8 @@ pub mod frame;
 pub mod packed_packed;
 #[macro_use]
 pub mod q_scale;
+#[cfg(test)]
+mod split;
 #[macro_use]
 pub mod store;
 #[macro_use]

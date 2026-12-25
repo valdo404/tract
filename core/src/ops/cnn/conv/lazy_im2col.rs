@@ -91,6 +91,10 @@ impl MMMInputFormat for LazyIm2colParams {
         1
     }
 
+    fn k_stride_bytes(&self) -> Option<usize> {
+        self.packer.k_stride_bytes()
+    }
+
     fn mem_size(&self, k: TDim, mn: TDim) -> TDim {
         k * mn * self.packer.dt.size_of()
     }
@@ -220,6 +224,7 @@ impl EvalOp for LazyIm2Col {
                 prefetch_offsets: prefetch_offsets.clone(),
                 prefetch_panels,
                 group_offset_bytes,
+                k: 0..self.params.k_byte_offsets.len(),
             }));
         }
         let output = PackedMatrixStorage::new_batched(&[1, self.group], values).into_tensor(dt);
@@ -258,6 +263,8 @@ struct LazyIm2colInput {
     /// Per-group base byte offset added to every gather. For group g this is
     /// `g * ci_per_group * c_stride * size_of(input)`. Zero for ungrouped convs.
     group_offset_bytes: isize,
+    /// The values of k gathered: a range of `im2col.k_byte_offsets`.
+    k: Range<usize>,
 }
 
 impl Display for LazyIm2colInput {
@@ -268,7 +275,7 @@ impl Display for LazyIm2colInput {
 
 impl Hash for LazyIm2colInput {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        (self.tensor.as_bytes(), &self.im2col, self.group_offset_bytes).hash(state);
+        (self.tensor.as_bytes(), &self.im2col, self.group_offset_bytes, &self.k).hash(state);
     }
 }
 
@@ -776,8 +783,8 @@ impl LazyIm2colInput {
 
 impl MMMInputValue for LazyIm2colInput {
     fn scratch_panel_buffer_layout(&self) -> Option<std::alloc::Layout> {
-        let k = self.im2col.k_byte_offsets.len();
-        Some(self.im2col.packer.single_panel_layout(k, self.tensor.datum_type().size_of()))
+        let size = self.tensor.datum_type().size_of();
+        Some(self.im2col.packer.single_panel_layout(self.k.len(), size))
     }
 
     fn panel_bytes(&self, i: usize, buffer: Option<*mut u8>) -> TractResult<*const u8> {
@@ -785,7 +792,7 @@ impl MMMInputValue for LazyIm2colInput {
     }
 
     fn k(&self) -> usize {
-        self.im2col.k_byte_offsets.len()
+        self.k.len()
     }
 
     fn mn(&self) -> usize {
@@ -798,6 +805,12 @@ impl MMMInputValue for LazyIm2colInput {
 
     fn exotic_fact(&self) -> &dyn ExoticFact {
         &*self.im2col
+    }
+    fn k_part(&self, k: Range<usize>) -> Option<Box<dyn MMMInputValue>> {
+        debug_assert!(k.end <= self.k.len());
+        let k = self.k.start + k.start..self.k.start + k.end;
+        // Rows prefetched for a whole panel ahead are too far for one of its parts.
+        Some(Box::new(LazyIm2colInput { k, prefetch_panels: 0, ..self.clone() }))
     }
     fn extract_at_mn_f16(&self, _mn: usize, _slice: &mut [f16]) -> TractResult<()> {
         unimplemented!()
@@ -812,9 +825,8 @@ impl LazyIm2colInput {
         let r = self.im2col.packer.r;
         let mn_start = i * r;
         let mn_end = (mn_start + self.im2col.packer.r).min(self.im2col.n_byte_offsets.len());
-        let k = self.im2col.k_byte_offsets.len();
         let mn_range = mn_start as isize..mn_end as isize;
-        let k_range = 0..k as isize;
+        let k_range = self.k.start as isize..self.k.end as isize;
         let packed = buffer.unwrap();
         if self.prefetch_panels > 0 {
             let target = mn_start + self.prefetch_panels * r;
@@ -822,7 +834,7 @@ impl LazyIm2colInput {
                 self.prefetch_panel(target);
             }
         }
-        if mn_range.len() == r && mn_start.is_multiple_of(r) {
+        if mn_range.len() == r {
             let mut writer = self.im2col.packer.write_single_panel_with_k_outer(packed as *mut T);
             self.write(&mut writer, k_range, mn_range);
         } else {

@@ -1957,6 +1957,35 @@ mod test {
         Tensor::from_shape(shape, &data).unwrap()
     }
 
+    /// Panels gathered over a range of k are the same as those of the whole im2col.
+    fn check_parts_of_k(model: &TypedModel) -> TractResult<()> {
+        use tract_linalg::mmm::{MMMInputValue, PackedMatrixStorage};
+        let node = model.nodes().iter().find(|n| n.op_is::<LazyIm2Col>()).unwrap();
+        let fact = model.outlet_fact(node.inputs[0])?;
+        let shape = fact.shape.as_concrete().unwrap();
+        let input = filled(shape, |i| (i % 251) as f32).cast_to_dt(fact.datum_type)?.into_owned();
+        let packed = node.op.eval(&EvalContext::out_of_plan(), tvec!(input.into_tvalue()))?;
+        for whole in packed[0].try_storage_as::<PackedMatrixStorage>()?.values() {
+            let step = whole.format().k_alignment();
+            let stride = whole.format().k_stride_bytes().unwrap();
+            let split = (whole.k() / 3).next_multiple_of(step).min(whole.k());
+            let read = |value: &dyn MMMInputValue, panel: usize| unsafe {
+                let mut buffer = Blob::for_layout(value.scratch_panel_buffer_layout().unwrap());
+                let ptr = value.panel_bytes(panel, Some(buffer.as_mut_ptr())).unwrap();
+                let len = value.k().div_ceil(step) * stride;
+                std::slice::from_raw_parts(ptr, len).to_vec()
+            };
+            let parts = [0..split, split..whole.k()].map(|k| whole.k_part(k).unwrap());
+            // The last panel may be a narrow one, padded with anything.
+            let panels = whole.mn() / whole.format().r();
+            for panel in (0..panels).step_by(panels / 16 + 1) {
+                let parts = parts.iter().flat_map(|p| read(&**p, panel)).collect::<Vec<_>>();
+                ensure!(read(&**whole, panel) == parts, "panel {panel}");
+            }
+        }
+        Ok(())
+    }
+
     /// A padded NCHW conv run by lazy im2col matches a naive convolution, border panels and
     /// row-straddling panels included. `unpadded` asserts it reads its input without a Pad,
     /// which holds for maps wide enough that border panels stay rare at any panel width.
@@ -1993,6 +2022,7 @@ mod test {
             model.nodes().iter().any(|n| n.op_is::<LazyIm2Col>()),
             "{ic}x{h}x{w} k{kh}x{kw} s{stride} g{group}: not run by lazy im2col"
         );
+        check_parts_of_k(&model)?;
         if unpadded {
             assert!(!model.nodes().iter().any(|n| n.op_is::<crate::ops::array::Pad>()), "padded");
         }

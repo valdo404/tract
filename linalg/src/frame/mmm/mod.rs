@@ -273,22 +273,16 @@ impl<K: MatMatMulKer> MatMatMul for K {
                 .downcast_mut::<ScratchSpaceImpl<K::Acc>>()
                 .context("Wrong scratch space type")?;
             scratch.prepare(self, m, n, non_linear)?;
+            if let Some(passes) = k_passes(self, m, n, scratch.prefer_col_outer, non_linear) {
+                return run_split(self, m, n, &passes);
+            }
             if n == 1 && self.nr() == 1 {
                 run_with_scratch_space_vec(self, m, scratch, non_linear)
             } else {
                 // k drives the cache-block size (0 if no product → max block).
-                let k = scratch.matmul_k;
                 #[cfg(target_arch = "riscv64")]
-                crate::riscv64::refresh_tlb_before_matmul(m * n * k);
-                run_with_scratch_space_2d(
-                    self,
-                    m,
-                    n,
-                    k,
-                    scratch.prefer_col_outer,
-                    scratch,
-                    non_linear,
-                )
+                crate::riscv64::refresh_tlb_before_matmul(m * n * scratch.matmul_k);
+                run_with_scratch_space_2d(self, m, n, &[(scratch, non_linear)])
             }
         }
     }
@@ -580,6 +574,123 @@ fn for_each_blocked_tile(
     Ok(())
 }
 
+/// Bytes an item of the larger of the two packed operands takes.
+fn item_bytes<TI: Datum>(a: &dyn MMMInputFormat, b: &dyn MMMInputFormat) -> usize {
+    let of = |format: &dyn MMMInputFormat| {
+        Some(format.k_stride_bytes()?.div_ceil(format.r() * format.k_alignment()))
+    };
+    of(a).max(of(b)).unwrap_or(TI::datum_type().size_of())
+}
+
+/// What a walk over the tiles runs on each of them.
+type Pass<'a, TI> = (&'a ScratchSpaceImpl<TI>, &'a [FusedSpec<'a>]);
+
+/// Values of k a pass goes through when a product is split along k: a panel of each operand
+/// then holds in the first level of cache, or close to it.
+const K_BLOCK: usize = 512;
+
+/// The specs of each pass over C if the product, `m` by `n`, is better split along k.
+///
+/// The walk reads one operand again for each panel of the other. It pays to split once that
+/// operand is out of the second level of cache.
+fn k_passes<'t, K: MatMatMulKer>(
+    ker: &K,
+    m: usize,
+    n: usize,
+    col_outer: bool,
+    specs: &[FusedSpec<'t>],
+) -> Option<Vec<TVec<FusedSpec<'t>>>> {
+    let Some(FusedSpec::AddMatMul { a, b, .. }) = specs.first() else { return None };
+    let k = a.k();
+    if k < 2 * K_BLOCK || m <= ker.mr() || n <= ker.nr() {
+        return None;
+    }
+    let item = item_bytes::<K::Acc>(a.format(), b.format());
+    let l2 = crate::cache::cache_info().l2;
+    if l2 == 0 || (if col_outer { m } else { n }) * k * item <= l2 {
+        return None;
+    }
+    split_along_k(K::Acc::datum_type(), K_BLOCK, specs)
+}
+
+/// The specs of passes that go through `k_block` values of k each, or a few more for the panels
+/// to be cut where they can be. Every pass but the first resumes from what the one before left in
+/// C: a kernel that adds the products to C one after the other gives the same result to the bit.
+fn split_along_k<'t>(
+    acc: DatumType,
+    k_block: usize,
+    specs: &[FusedSpec<'t>],
+) -> Option<Vec<TVec<FusedSpec<'t>>>> {
+    // Sums go through C, which must hold them as they are, and which nothing else may read.
+    let [FusedSpec::AddMatMul { a, b, packing }, then @ .., FusedSpec::Store(c)] = specs else {
+        return None;
+    };
+    let reads_c = |spec: &FusedSpec| {
+        use FusedSpec::*;
+        matches!(spec, AddUnicast(_) | Store(_) | AddMatMul { .. })
+    };
+    if a.k() != b.k() || c.datum_type != acc || then.iter().any(reads_c) {
+        return None;
+    }
+    let k = a.k();
+    let k_block = k_block
+        .next_multiple_of(num_integer::lcm(a.format().k_alignment(), b.format().k_alignment()));
+    (0..k.div_ceil(k_block))
+        .map(|pass| {
+            let range = pass * k_block..k.min((pass + 1) * k_block);
+            let last = range.end == k;
+            let mut specs = tvec!();
+            if pass > 0 {
+                specs.push(FusedSpec::AddUnicast(*c));
+            }
+            specs.push(FusedSpec::AddMatMul {
+                a: AsInputValue::Owned(a.k_part(range.clone())?),
+                b: AsInputValue::Owned(b.k_part(range)?),
+                packing: *packing,
+            });
+            if last {
+                specs.extend(then.iter().cloned());
+            }
+            specs.push(FusedSpec::Store(*c));
+            Some(specs)
+        })
+        .collect()
+}
+
+/// Runs passes that [`split_along_k`] made.
+unsafe fn run_split<K: MatMatMulKer>(
+    ker: &K,
+    m: usize,
+    n: usize,
+    passes: &[TVec<FusedSpec>],
+) -> TractResult<()> {
+    let mut scratches = Vec::with_capacity(passes.len());
+    for specs in passes {
+        let mut scratch = ScratchSpaceImpl::<K::Acc>::default();
+        unsafe { scratch.prepare(ker, m, n, specs)? };
+        scratches.push(scratch);
+    }
+    let passes: Vec<_> = scratches.iter().zip(passes).map(|(s, specs)| (s, &**specs)).collect();
+    unsafe { run_with_scratch_space_2d(ker, m, n, &passes) }
+}
+
+/// The tiles of a rectangle of panels, pass after pass.
+unsafe fn run_passes<K: MatMatMulKer>(
+    ker: &K,
+    m: Range<usize>,
+    n: Range<usize>,
+    llc_share: usize,
+    passes: &[Pass<K::Acc>],
+) -> TractResult<()> {
+    for (scratch, specs) in passes {
+        let (k, col_outer) = (scratch.matmul_k, scratch.prefer_col_outer);
+        unsafe {
+            run_blocked(ker, m.clone(), n.clone(), k, col_outer, llc_share, scratch, specs)?;
+        }
+    }
+    Ok(())
+}
+
 /// Tile walk over one panel rectangle — the whole grid on the single-thread
 /// path, one dispatch chunk on the rayon path — blocked into cache-sized panel
 /// blocks for locality (the naive nested loop re-streams the whole inner operand
@@ -602,7 +713,7 @@ unsafe fn run_blocked<K: MatMatMulKer>(
     non_linear: &[FusedSpec],
 ) -> TractResult<()> {
     unsafe {
-        let elem = K::Acc::datum_type().size_of();
+        let elem = scratch.matmul_item_bytes;
         let (mr, nr) = (ker.mr(), ker.nr());
         let (m_panels, n_panels) = (m.len(), n.len());
         let (blk, blk_outer, col_outer) = if scratch.extracts_a {
@@ -630,30 +741,18 @@ unsafe fn run_with_scratch_space_2d<K: MatMatMulKer>(
     ker: &K,
     m: usize,
     n: usize,
-    k: usize,
-    col_outer: bool,
-    scratch: &ScratchSpaceImpl<K::Acc>,
-    non_linear: &[FusedSpec],
+    passes: &[Pass<K::Acc>],
 ) -> TractResult<()> {
     unsafe {
         let (m_panels, n_panels) = (m.divceil(ker.mr()), n.divceil(ker.nr()));
         #[cfg(feature = "multithread-mm")]
+        let k = passes.iter().map(|(scratch, _)| scratch.matmul_k).sum();
+        #[cfg(feature = "multithread-mm")]
         let chunk = |ia_start, ia_end, ib_start, ib_end, concurrency| {
-            run_blocked(
-                ker,
-                ia_start..ia_end,
-                ib_start..ib_end,
-                k,
-                col_outer,
-                concurrency,
-                scratch,
-                non_linear,
-            )
+            run_passes(ker, ia_start..ia_end, ib_start..ib_end, concurrency, passes)
         };
         match crate::multithread::current_tract_executor() {
-            Executor::SingleThread => {
-                run_blocked(ker, 0..m_panels, 0..n_panels, k, col_outer, 1, scratch, non_linear)
-            }
+            Executor::SingleThread => run_passes(ker, 0..m_panels, 0..n_panels, 1, passes),
             #[cfg(feature = "multithread-mm")]
             Executor::MultiThread(pool) => chunked_dispatch_rayon(
                 Some(&pool),
