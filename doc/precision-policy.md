@@ -18,8 +18,8 @@ correct. They break down in four places.
   the model never states: the type weights are unpacked to, whether activations are
   re-quantised, the accumulator, and the epilogue. Whether a Metal kernel that unpacks Q4_0 into
   f16 tiles is "lowering" depends on which declared type you compare against.
-- **Opt-ins are process-global.** `TRACT_CUDA_ALLOW_TF32` and `TRACT_AMX_BF16` apply
-  to every model in the process and are read at eval or kernel-dispatch time. Two
+- **Opt-ins are process-global.** `TRACT_CUDA_ALLOW_TF32`, `TRACT_AMX_BF16` and
+  `TRACT_AMX_F32_TWO_PIECES` apply to every model in the process and are read at eval or kernel-dispatch time. Two
   models served from one process cannot differ, and the knowledge that "this model
   tolerates TF32" lives in someone's environment rather than with the model.
 - **Several kernels already deviate silently.** See the inventory in section 5.
@@ -349,6 +349,7 @@ a test checks the declarations against this table.
 | L6 | an unspecified compute type on f16/bf16 inputs resolves to the input type, so f16 models accumulate in f16 (arm64fp16 matmul kernels) | `default_compute_dt` | LEGACY | `mm.acc=f16` | at least f32 for f16/bf16 under `strict`; f16 exporters write `compute_dt = f16` when they mean it, deployers grant `mm.acc=f16`. Needs before/after numbers on ARM (Pi 5, R6S, M-series) and an audit of what the GPU f16/bf16 kernels accumulate in |
 | P1 | `TRACT_CUDA_ALLOW_TF32` (global, read at eval) | CUDA cuDNN conv | PORT | — | `mm.{w,act}=tf32`, decided at lowering as a per-op math type (cuDNN descriptor, cuBLASLt compute type, not per-handle math mode) |
 | P2 | `TRACT_AMX_BF16` (global, read in linalg) | x86 AMX | PORT | — | `mm.{w,act}=bf16`, passed through the kernel-selection query |
+| P4 | `TRACT_AMX_F32_TWO_PIECES` (global, read in linalg): f32 operands to 16 bits, ~2^-16 relative error per product, f32 accumulator | x86 AMX | PORT | — | a tolerance between f32 and `mm.{w,act}=bf16`, passed through the kernel-selection query |
 | P3 | `TRACT_WGPU_ALLOW_F16_ACCUMULATION` (PR #3316: scopable, read when the op is lowered, stored on the op, kept through epilogue fusion) | wgpu f16 conv / matmul kernels | PORT | — | `mm.{acc,epi}=f16`. Not a deviation: the default stays f32, above the floor; the knob asks for the floor (3.3). |
 
 L5 measured on VoxCPM2 (f32 export, relative max error against PyTorch, flash attention cast to

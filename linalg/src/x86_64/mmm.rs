@@ -444,6 +444,9 @@ fn amx_bf16_preferred(
 /// each `k` of a tile, and for the packing of an item of B.
 #[cfg(all(tract_amx_int8, tract_amx_bf16))]
 const AMX_F32_COSTS: [f32; 4] = [350e-9, 110e-9, 6.2e-9, 0.18e-9];
+/// The same where the operands are cut in two pieces.
+#[cfg(all(tract_amx_int8, tract_amx_bf16))]
+const AMX_F32_TWO_PIECES_COSTS: [f32; 4] = [350e-9, 110e-9, 3.8e-9, 0.14e-9];
 /// The share of the cost of a whole tile that remains where 16 columns at most are of use.
 #[cfg(all(tract_amx_int8, tract_amx_bf16))]
 const AMX_F32_HALF_TILE: f32 = 0.65;
@@ -461,7 +464,9 @@ fn amx_f32_preferred(
         return None;
     }
     let (m, k, n) = (query.m?, query.k?, query.n?);
-    let [call, tile, by_k, packing] = AMX_F32_COSTS;
+    let two_pieces = crate::knobs::TRACT_AMX_F32_TWO_PIECES.get();
+    let [call, tile, by_k, packing] =
+        if two_pieces { AMX_F32_TWO_PIECES_COSTS } else { AMX_F32_COSTS };
     let cols = match n % 32 {
         0 => 0.,
         1..=16 => AMX_F32_HALF_TILE,
@@ -470,7 +475,13 @@ fn amx_f32_preferred(
     let by_tile = tile + by_k * k.next_multiple_of(32) as f32;
     let amx = call + m.div_ceil(32) as f32 * cols * by_tile + packing * (n * k) as f32;
     let others = super::intel_avx512_linear::linear_model().best_time(suitable, m, k, n)?;
-    (amx < others).then(|| super::amx_f32::avx512amx_mmm_f32_32x32.name.as_str())
+    (amx < others).then(|| {
+        if two_pieces {
+            super::amx_f32::avx512amx_mmm_f32_32x32_2_pieces.name.as_str()
+        } else {
+            super::amx_f32::avx512amx_mmm_f32_32x32.name.as_str()
+        }
+    })
 }
 
 #[cfg(all(tract_amx_int8, tract_amx_bf16))]
