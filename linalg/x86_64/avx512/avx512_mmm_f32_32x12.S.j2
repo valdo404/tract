@@ -43,14 +43,26 @@
     test    rbx,    rbx
     jz      {{L}}non_linear_loop
 
-    cmp     qword ptr [rdi + 32], 1
+    // A tile that overhangs C tells how many of its columns are of use: see `live_cols`.
+    movzx   r8d,    byte ptr [rdi + 34]
+    cmp     byte ptr [rdi + 32], 1
     je      {{L}}packed_rows
 
+    test    r8d,    r8d
+    jz      {{L}}main_loop_packed_packed_12
+    cmp     r8d,    4
+    jbe     {{L}}main_loop_packed_packed_4
+    cmp     r8d,    8
+    jbe     {{L}}main_loop_packed_packed_8
+
+{% for cols in [12, 8, 4] %}
 {{align}} 16
-{{L}}main_loop_packed_packed:
+{{L}}main_loop_packed_packed_{{cols}}:
     vmovaps         zmm24, zmmword ptr [rax]
     vmovaps         zmm25, zmmword ptr [rax + 64]
-{% for i in range(0, 12) %}
+    prefetcht0      [rax + 2048]
+    prefetcht0      [rax + 2112]
+{% for i in range(0, cols) %}
     vbroadcastss    zmm{{ 26 + i % 6 }}, dword ptr [rcx + {{ i * 4 }}]
     vfmadd231ps     zmm{{ i * 2 }}, zmm24, zmm{{ 26 + i % 6 }}
     vfmadd231ps     zmm{{ i * 2 + 1 }}, zmm25, zmm{{ 26 + i % 6 }}
@@ -58,11 +70,13 @@
     add             rax, 128
     add             rcx, 48
     dec             rbx
-    jnz             {{L}}main_loop_packed_packed
+    jnz             {{L}}main_loop_packed_packed_{{cols}}
 
     jmp             {{L}}non_linear_loop
+{% endfor %}
 
 {{L}}packed_rows:
+    mov             edx, r8d
     mov             rsi, [rcx + 8]      // from one row to the next
     mov             rcx, [rcx]          // rows 0, 3, 6, 9
     lea             r11, [rsi + rsi * 2]
@@ -70,26 +84,39 @@
     lea             r9,  [r8 + r11]
     lea             r10, [r9 + r11]
 
+    test            edx, edx
+    jz              {{L}}main_loop_packed_rows_12
+    cmp             edx, 4
+    jbe             {{L}}main_loop_packed_rows_4
+    cmp             edx, 8
+    jbe             {{L}}main_loop_packed_rows_8
+
+{% for cols in [12, 8, 4] %}
 {{align}} 16
-{{L}}main_loop_packed_rows:
+{{L}}main_loop_packed_rows_{{cols}}:
     vmovaps         zmm24, zmmword ptr [rax]
     vmovaps         zmm25, zmmword ptr [rax + 64]
+    prefetcht0      [rax + 2048]
+    prefetcht0      [rax + 2112]
 {% for row in ["rcx", "r8", "r9", "r10"] %}
 {% set i = loop.index0 * 3 %}
-    vbroadcastss    zmm{{ 26 + i % 6 }}, dword ptr [{{row}}]
-    vbroadcastss    zmm{{ 27 + i % 6 }}, dword ptr [{{row}} + rsi]
-    vbroadcastss    zmm{{ 28 + i % 6 }}, dword ptr [{{row}} + rsi * 2]
-{% for j in range(0, 3) %}
+{% for j in range(0, 3) %}{% if i + j < cols %}
+    vbroadcastss    zmm{{ 26 + (i + j) % 6 }}, dword ptr [{{row}}{{ ["", " + rsi", " + rsi * 2"][j] }}]
+{% endif %}{% endfor %}
+{% for j in range(0, 3) %}{% if i + j < cols %}
     vfmadd231ps     zmm{{ (i + j) * 2 }}, zmm24, zmm{{ 26 + (i + j) % 6 }}
     vfmadd231ps     zmm{{ (i + j) * 2 + 1 }}, zmm25, zmm{{ 26 + (i + j) % 6 }}
-{% endfor %}
+{% endif %}{% endfor %}
+{% if i < cols %}
     add             {{row}}, 4
+{% endif %}
 {% endfor %}
     add             rax, 128
     dec             rbx
-    jnz             {{L}}main_loop_packed_rows
+    jnz             {{L}}main_loop_packed_rows_{{cols}}
 
     jmp             {{L}}non_linear_loop
+{% endfor %}
 
 {% set from = 0 %}{% set to = 23 %}{% include "f32_scalars.j2" %}
 {% set mr = 32 %}{% set from = 0 %}{% set to = 23 %}{% include "f32_per_rows.j2" %}
@@ -127,6 +154,8 @@
 
     vmovups         zmm24, zmmword ptr [rax]
     vmovups         zmm25, zmmword ptr [rax + 64]
+    prefetcht0      [rax + 2048]
+    prefetcht0      [rax + 2112]
 
 {% for i in range(0, 12) %}
     vbroadcastss    zmm26, dword ptr [rbx + {{ i * 4 }} ]
