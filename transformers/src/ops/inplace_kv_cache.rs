@@ -99,6 +99,17 @@ impl InPlaceKvCache {
         Ok(full)
     }
 
+    /// Forget everything from `len` on. The buffer keeps its capacity.
+    pub fn truncate(&mut self, len: usize) {
+        self.len = self.len.min(len);
+    }
+
+    /// Copy of the positions of `range`.
+    pub fn range(&self, range: std::ops::Range<usize>) -> TractResult<Tensor> {
+        ensure!(range.start <= range.end && range.end <= self.len, "{range:?} of {}", self.len);
+        self.buffer.as_ref().context("empty kv-cache")?.slice(self.axis, range.start, range.end)
+    }
+
     /// Contiguous `[0..len]` copy. This is what a consumer needing an owned,
     /// packed tensor forces — it re-introduces the per-step O(len) copy, so it is
     /// only kept to A/B against `valid_view`.
@@ -196,6 +207,37 @@ pub struct InPlaceKvSdpaState {
     scale: Option<f32>,
     k: InPlaceKvCache,
     v: InPlaceKvCache,
+}
+
+/// What a caller that shares the start of a sequence between several needs: to take positions out
+/// of a cache, to put them in another, and to go back.
+impl InPlaceKvSdpaState {
+    /// Positions held.
+    pub fn len(&self) -> usize {
+        self.k.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.k.is_empty()
+    }
+
+    /// Forget everything from the position `len` on.
+    pub fn truncate(&mut self, len: usize) {
+        self.k.truncate(len);
+        self.v.truncate(len);
+    }
+
+    /// Copy of the keys and of the values of the positions of `range`.
+    pub fn range(&self, range: std::ops::Range<usize>) -> TractResult<[Tensor; 2]> {
+        Ok([self.k.range(range.clone())?, self.v.range(range)?])
+    }
+
+    /// Append positions that [`Self::range`] gave, from this state or from one of the same op.
+    pub fn append(&mut self, [k, v]: [&Tensor; 2]) -> TractResult<()> {
+        ensure!(k.shape()[self.axis] == v.shape()[self.axis]);
+        self.k.push(k.cast_to::<f32>()?.as_ref())?;
+        self.v.push(v.cast_to::<f32>()?.as_ref())
+    }
 }
 
 impl OpState for InPlaceKvSdpaState {
@@ -432,6 +474,43 @@ mod tests {
         check_matches_concat(&[vec![2, 2], vec![2, 1], vec![2, 3]], 1)?;
         check_matches_concat(&[vec![1, 3, 2, 8], vec![1, 3, 3, 8], vec![1, 3, 1, 8]], 2)?;
         Ok(())
+    }
+
+    /// A state rebuilt out of the pieces of another goes on as the other does.
+    #[test]
+    fn state_rebuilt_from_ranges_goes_on_alike() -> TractResult<()> {
+        let op = fused_sdpa(true);
+        let ctx = EvalContext::out_of_plan();
+        let turn = |state: &mut InPlaceKvSdpaState, len: usize, seed: f32| -> TractResult<Tensor> {
+            let t = |i: f32| {
+                let mut t = seq_tensor(&[1, 2, len, 16], seed + i);
+                t.try_as_plain_ram_mut()?
+                    .as_slice_mut::<f32>()?
+                    .iter_mut()
+                    .for_each(|x| *x = x.sin());
+                TractResult::Ok(t.into_tvalue())
+            };
+            Ok(state.eval(&ctx, &op, tvec!(t(0.)?, t(0.1)?, t(0.2)?))?.remove(0).into_tensor())
+        };
+        let new = || -> TractResult<InPlaceKvSdpaState> {
+            Ok(*op.state(&ctx)?.unwrap().downcast::<InPlaceKvSdpaState>().ok().unwrap())
+        };
+        let mut a = new()?;
+        turn(&mut a, 7, 1.)?;
+        let mut b = new()?;
+        ensure!(b.is_empty());
+        for range in [0..3, 3..7] {
+            let [k, v] = a.range(range)?;
+            b.append([&k, &v])?;
+        }
+        ensure!(a.range(5..8).is_err());
+        // What it goes back over leaves no trace.
+        turn(&mut b, 4, 5.)?;
+        ensure!(b.len() == 11);
+        b.truncate(7);
+        ensure!(b.len() == 7);
+        let (a, b) = (turn(&mut a, 2, 9.)?, turn(&mut b, 2, 9.)?);
+        a.close_enough(&b, Approximation::Exact)
     }
 
     #[test]
