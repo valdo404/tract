@@ -60,6 +60,8 @@ pub mod act_f16_fp16;
 pub mod amx;
 #[cfg(target_arch = "x86_64")]
 pub mod amx_bf16;
+#[cfg(all(tract_amx_int8, tract_amx_bf16))]
+pub mod amx_f32;
 #[cfg(tract_amx_int8)]
 pub mod amx_int8_wide;
 #[cfg(target_arch = "x86_64")]

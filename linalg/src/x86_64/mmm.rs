@@ -434,6 +434,55 @@ fn amx_bf16_preferred(
     }
 }
 
+/// What the f32 AMX kernel costs, in seconds: for a product, for each 32x32 tile whatever `k`, for
+/// each `k` of a tile, and for the packing of an item of B.
+#[cfg(all(tract_amx_int8, tract_amx_bf16))]
+const AMX_F32_COSTS: [f32; 4] = [350e-9, 110e-9, 6.2e-9, 0.18e-9];
+/// The share of the cost of a whole tile that remains where 16 columns at most are of use.
+#[cfg(all(tract_amx_int8, tract_amx_bf16))]
+const AMX_F32_HALF_TILE: f32 = 0.65;
+
+/// The f32 AMX kernel where it is faster than the best of the AVX-512 ones, over known shapes.
+#[cfg(all(tract_amx_int8, tract_amx_bf16))]
+fn amx_f32_preferred(
+    _isa: &IsaSet,
+    dt: DatumType,
+    query: &Query,
+    suitable: &[Suitable],
+) -> Option<&'static str> {
+    // A caller that takes no extractor is a convolution, which writes the panels of B itself.
+    if dt != DatumType::F32 || !query.allow_extractor {
+        return None;
+    }
+    let (m, k, n) = (query.m?, query.k?, query.n?);
+    let [call, tile, by_k, packing] = AMX_F32_COSTS;
+    let cols = match n % 32 {
+        0 => 0.,
+        1..=16 => AMX_F32_HALF_TILE,
+        _ => 1.,
+    } + (n / 32) as f32;
+    let by_tile = tile + by_k * k.next_multiple_of(32) as f32;
+    let amx = call + m.div_ceil(32) as f32 * cols * by_tile + packing * (n * k) as f32;
+    let others = super::intel_avx512_linear::linear_model().best_time(suitable, m, k, n)?;
+    (amx < others).then(|| super::amx_f32::avx512amx_mmm_f32_32x32.name.as_str())
+}
+
+#[cfg(all(tract_amx_int8, tract_amx_bf16))]
+inventory::submit! {
+    MmmTier {
+        arch: Some(Arch::X86_64),
+        precedence: 10,
+        name: "avx512amx-f32",
+        applies: |isa| {
+            isa.has(Isa::X86_64Avx2)
+                && isa.has(Isa::X86_64Fma)
+                && isa.has(Isa::X86_64Avx512f)
+                && isa.has(Isa::X86_64AmxBf16)
+        },
+        preferred: amx_f32_preferred,
+    }
+}
+
 #[cfg(tract_amx_bf16)]
 inventory::submit! {
     MmmTier {

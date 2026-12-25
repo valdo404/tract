@@ -18,12 +18,12 @@ const K_TILE: usize = 64;
 const B_BLOCK: usize = 32 * K_TILE;
 
 #[repr(C, align(64))]
-struct Aligned<T>(T);
+pub(super) struct Aligned<T>(pub(super) T);
 
 type Tile = [[i32; 32]; 32];
 
 /// Palette 1, eight tiles of 16 rows of 64 bytes.
-static CONFIG: Aligned<[u8; 64]> = {
+pub(super) static CONFIG: Aligned<[u8; 64]> = {
     let mut config = [0u8; 64];
     config[0] = 1;
     let mut tile = 0;
