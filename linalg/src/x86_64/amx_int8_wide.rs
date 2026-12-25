@@ -150,12 +150,16 @@ unsafe fn apply_avx512(ab: &mut Tile, op: &FusedKerSpec<i32>) -> isize {
             FusedKerSpec::PerRowSubF(rows) => {
                 each_vector(ab, |x, row, _| _mm512_sub_epi32(x, _mm512_set1_epi32(*rows.add(row))));
             }
-            FusedKerSpec::Dequantize { scale, floor, offset } => {
-                let scale = _mm512_set1_ps(*scale);
+            FusedKerSpec::Dequantize { scale, floor, offset, scales } => {
+                let scales = if scales.is_null() {
+                    [_mm512_set1_ps(*scale); 2]
+                } else {
+                    load_cols(*scales as *const i32).map(|x| _mm512_castsi512_ps(x))
+                };
                 let offsets = (!offset.is_null()).then(|| load_cols(*offset as *const i32));
                 let floor = (*floor > f32::NEG_INFINITY).then(|| _mm512_set1_ps(*floor));
                 each_vector(ab, |x, _, half| {
-                    let mut x = _mm512_mul_ps(_mm512_cvtepi32_ps(x), scale);
+                    let mut x = _mm512_mul_ps(_mm512_cvtepi32_ps(x), scales[half]);
                     if let Some(offsets) = offsets {
                         x = _mm512_add_ps(x, _mm512_castsi512_ps(offsets[half]));
                     }

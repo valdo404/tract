@@ -395,13 +395,14 @@ where
                     unimplemented!("Missing AddUnicast type");
                 }
             }
-            FusedKerSpec::Dequantize { scale, floor, offset } => {
+            FusedKerSpec::Dequantize { scale, floor, offset, scales } => {
                 if TI::datum_type() != i32::datum_type() {
                     return 1;
                 }
                 for row in ab.iter_mut() {
                     for (col, x) in row.iter_mut().enumerate() {
                         let x = x as *mut TI;
+                        let scale = if scales.is_null() { scale } else { *scales.add(col) };
                         let mut y = *(x as *const i32) as f32 * scale;
                         if !offset.is_null() {
                             y += *offset.add(col);

@@ -46,10 +46,12 @@ pub enum FusedSpec<'t> {
     QScale(isize, RoundingPolicy, i32),
     RoundingShiftRight(usize, RoundingPolicy),
     ShiftLeft(usize),
-    /// Turns the i32 accumulators to f32: `max(x * scale + offset[col], floor)`. Only a `Store`
-    /// of f32 may follow. A kernel takes it if [`super::MatMatMul::can_fuse`] says so.
+    /// Turns the i32 accumulators to f32: `max(x * scale + offset[col], floor)`, where `scales[col]`
+    /// takes the place of `scale` if there are any. Only a `Store` of f32 may follow. A kernel takes
+    /// it if [`super::MatMatMul::can_fuse`] says so.
     Dequantize {
         scale: f32,
+        scales: Option<TensorView<'t>>,
         offset: Option<TensorView<'t>>,
         floor: Option<f32>,
     },
@@ -122,9 +124,9 @@ pub enum FusedKerSpec<TI: Copy> {
     // jump_to:add_mat_mul
     AddMatMul { k: usize, pa: *const u8, pb: *const u8, packing: usize },
 
-    // In the jump table of the assembly kernels that declare it only. Without an offset the pointer
-    // is null, without a floor it is -inf.
-    Dequantize { scale: f32, floor: f32, offset: *const f32 },
+    // In the jump table of the assembly kernels that declare it only. Without offsets or scales by
+    // column the pointer is null, without a floor it is -inf.
+    Dequantize { scale: f32, floor: f32, offset: *const f32, scales: *const f32 },
 }
 
 unsafe impl<TI: Copy> Send for FusedKerSpec<TI> {}
