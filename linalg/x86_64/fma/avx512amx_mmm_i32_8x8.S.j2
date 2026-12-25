@@ -104,7 +104,9 @@ avx512amx_mmm_i32_8x8_{{suffix}} proc
     mov         byte ptr  [rsp + 50], 16  // rows[2]  = 16 (tmm2)
     ldtilecfg   [rsp]
 
-{% include "dispatcher.j2" %}
+{% set dequantizes = true %}{% include "dispatcher.j2" %}
+
+{% include "i32_8x8_dequantize.j2" %}
 
 {{L}}clear:
     vzeroall

@@ -253,7 +253,7 @@ impl MmmDispatch {
         use crate::isa::Isa;
         match accumulator {
             DatumType::F32 if self.isa.has(Isa::X86_64Fma) => Some(StoreAxis::M),
-            DatumType::I32 if self.isa.has(Isa::X86_64AmxInt8) => Some(StoreAxis::N),
+            DatumType::I32 if self.isa.has(Isa::X86_64Avx512Vnni) => Some(StoreAxis::N),
             _ => None,
         }
     }

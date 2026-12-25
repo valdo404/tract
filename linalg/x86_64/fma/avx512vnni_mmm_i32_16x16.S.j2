@@ -10,10 +10,10 @@
 // throughput tier of qmmm_i32 on big cores that have AVX-512-VNNI but no AMX
 // (Cascade Lake / Ice Lake / Tiger Lake server + client SKUs).
 //
-// VPDPBUSD is u8 x s8, so (like the 8x8 kernel) the A bytes are offset by +128
-// to become u8 and the resulting 128 * sum_k(B[n]) bias is removed per column
-// after the loop; the i32 accumulators are then bit-identical to the AVX2 /
-// VNNI-8x8 / AMX reference paths.
+// VPDPBUSD is u8 x s8, so the B bytes are offset by +128 to become u8 and the
+// resulting 128 * sum_k(A[m]) bias is removed per row after the loop; the i32
+// accumulators are then bit-identical to the AVX2 / VNNI-8x8 / AMX reference
+// paths.
 //
 // A and B both use PackedI8K4(16): per K=4 block, 16 elements x 4 K-bytes = 64
 // bytes, element e at byte offset e*4 holding [e, 4kb..4kb+3]; K is zero-padded
@@ -21,12 +21,12 @@
 //
 // REGISTER LAYOUT
 //   zmm0..zmm15 = accumulators, ROW-MAJOR: zmm{m} holds the 16 i32 lanes
-//                 [C[m, 0], C[m, 1], ..., C[m, 15]] for row m. Row-major makes
-//                 the per-column +128 bias a single vector subtract and lets
+//                 [C[m, 0], C[m, 1], ..., C[m, 15]] for row m. Row-major lets
 //                 the Store path write each row with one vmovdqu32.
-//   zmm16 = B K=4 block (lane n = B[n, 4kb..]);  zmm17 = u8 ones (0x01010101);
-//   zmm18 = broadcast A[m, 4kb..] (+128 -> u8);  zmm19 = bias (sum_k B[n]);
-//   zmm20 = 0x80808080 (the +128 byte bias added to A).
+//   zmm16 = B K=4 block (lane n = B[n, 4kb..], +128 -> u8);
+//   zmm17 = u8 ones (0x01010101);  zmm18 = temporary;
+//   zmm19 = bias (lane m = sum_k A[m]);
+//   zmm20 = 0x80808080 (the +128 byte bias added to B).
 
 {% if msvc %}
 
@@ -89,7 +89,9 @@ avx512vnni_mmm_i32_16x16_{{suffix}} proc
     mov         [rsp], eax
     ldmxcsr     [rsp]
 
-{% include "dispatcher.j2" %}
+{% set dequantizes = true %}{% include "dispatcher.j2" %}
+
+{% include "i32_16x16_dequantize.j2" %}
 
 {{L}}clear:
     // vzeroall only zeros lower-256 of zmm0..15; explicitly zero the full
@@ -134,35 +136,31 @@ avx512vnni_mmm_i32_16x16_{{suffix}} proc
 {{L}}main_loop_packed_packed_i8i8:
     // PackedI8K4(16) for both A and B: per K=4 block, 16 elements x 4 K-bytes =
     // 64 bytes, element e at byte offset e*4 holding [e, 4kb..4kb+3].
-    //   B block  -> zmm16, lane n = B[n, 4kb..]              (the s8 operand)
-    //   A[m] (its 4 K-bytes) broadcast to all 16 lanes, +128 -> the u8 operand
-    // VPDPBUSD zmm{m}, A_bcast(u8), Bblock(s8): lane n += sum_t (A[m,t]+128)*B[n,t]
-    //   = C[m, n] + 128 * sum_t B[n, t]. That 128*sum_k(B[n]) bias is the same
-    // for every row m, so it is accumulated once per column in zmm19 (via a u8
-    // all-ones VPDPBUSD) and subtracted from every accumulator after the loop,
-    // leaving the i32 accumulators bit-identical to the AVX2 / 8x8 paths.
+    // VPDPBUSD is u8 x s8. The B block takes the +128 offset, once for the 16 rows,
+    // and the 4 K-bytes of A[m] are broadcast by the instruction itself:
+    //   zmm{m} lane n += sum_t (B[n,t]+128)*A[m,t] = C[m, n] + 128 * sum_t A[m, t]
+    // The bias is the same for all columns of a row: sum_k(A[m]) is accumulated in
+    // lane m of zmm19 and its 128-fold subtracted from the row after the loop.
 
     add             rcx,    3
     shr             rcx,    2                      // rcx <- ceil(k/4) K=4 blocks
 
     mov             r8d,    0x01010101
-    vmovd           xmm17,  r8d
-    vpbroadcastd    zmm17,  xmm17                  // zmm17 <- u8 ones (sum of B)
-
+    vpbroadcastd    zmm17,  r8d                    // zmm17 <- u8 ones (sum of A)
     mov             r8d,    0x80808080
-    vmovd           xmm20,  r8d
-    vpbroadcastd    zmm20,  xmm20                  // zmm20 <- byte 0x80 (A + 128)
-
-    vpxorq          zmm19,  zmm19,  zmm19          // zmm19 <- per-col sum_k B[n]
+    vpbroadcastd    zmm20,  r8d                    // zmm20 <- byte 0x80 (B + 128)
+    vpxorq          zmm19,  zmm19,  zmm19          // zmm19 <- per-row sum_k A[m]
 
 {{L}}loop_4k_i8i8_16x16:
-    vmovdqu32       zmm16,  [rbx]                  // B block: lane n = B[n, 4kb..]
-    vpdpbusd        zmm19,  zmm17,  zmm16          // sum_k B[n] += sum_t B[n, 4kb+t]
+    vpaddb          zmm16,  zmm20,  zmmword ptr [rbx]   // s8 -> u8 (+128, modular)
+    vpdpbusd        zmm19,  zmm17,  zmmword ptr [rax]   // sum_k A[m] += sum_t A[m, 4kb+t]
 
     {% for m in range(0, 16) %}
-    vpbroadcastd    zmm18,  dword ptr [rax + {{ m * 4 }}]
-    vpaddb          zmm18,  zmm18,  zmm20          // s8 -> u8 (+128, modular)
-    vpdpbusd        zmm{{m}}, zmm18, zmm16         // acc[m][n] += sum_t (A[m]+128)*B[n]
+{% if msvc %}
+    vpdpbusd        zmm{{m}}, zmm16, dword bcst [rax + {{ m * 4 }}]
+{% else %}
+    vpdpbusd        zmm{{m}}, zmm16, dword ptr [rax + {{ m * 4 }}]{1to16}
+{% endif %}
     {% endfor %}
 
     add             rax,    64                     // next A K=4 block (16 rows * 4 K)
@@ -170,10 +168,11 @@ avx512vnni_mmm_i32_16x16_{{suffix}} proc
     dec             rcx
     jnz             {{L}}loop_4k_i8i8_16x16
 
-    // remove the +128 bias added on A: acc[m][n] -= 128 * sum_k B[n] (per column)
-    vpslld          zmm19,  zmm19,  7              // lane n <- 128 * sum_k B[n]
+    vpslld          zmm19,  zmm19,  7              // lane m <- 128 * sum_k A[m]
     {% for m in range(0, 16) %}
-    vpsubd          zmm{{m}}, zmm{{m}}, zmm19
+    valignd         zmm18,  zmm19,  zmm19, {{m}}
+    vpbroadcastd    zmm18,  xmm18
+    vpsubd          zmm{{m}}, zmm{{m}}, zmm18
     {% endfor %}
 
     jmp             {{L}}non_linear_loop
