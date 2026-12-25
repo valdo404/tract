@@ -144,7 +144,7 @@ unsafe fn transpose_panel_32_avx512(
 /// Transpose `rows` rows of `cols` items, both 16 at most, into `cols` rows of `rows` items.
 #[inline]
 #[target_feature(enable = "avx512f")]
-unsafe fn transpose_16x16_avx512(
+pub(super) unsafe fn transpose_16x16_avx512(
     src: *const f32,
     src_stride: isize,
     dst: *mut f32,
