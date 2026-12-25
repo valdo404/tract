@@ -11,6 +11,8 @@ pub mod packed_packed;
 #[macro_use]
 pub mod q_scale;
 #[cfg(test)]
+#[cfg(all(feature = "multithread-mm", not(target_family = "wasm")))]
+mod gather;
 mod split;
 #[macro_use]
 pub mod store;
