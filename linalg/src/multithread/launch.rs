@@ -10,7 +10,7 @@
 //! for their turn after each. So a thread from outside of the pool is not helped by the pool but
 //! by a crew of one thread less, all of which it needs.
 use std::cell::Cell;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
@@ -135,8 +135,61 @@ fn keep_awake(pool: &ThreadPool, state: &Arc<Awake>, wanted: usize, linger: usiz
     }
 }
 
+/// The parts of a launch, in one contiguous share for each thread.
+///
+/// Ops that follow each other cut the same tensors along the same axis, so a thread that keeps its
+/// share from one launch to the next finds in its own cache what it wrote there. A thread done
+/// with its share helps with the others.
+struct Shares {
+    count: usize,
+    /// For each share, the next part to take in it, and whether a thread has it as its own.
+    shares: Vec<Share>,
+    stopped: AtomicBool,
+}
+
+/// On a cache line of its own, and on the next one too as they are fetched by pairs.
+#[repr(align(128))]
+struct Share {
+    next: AtomicUsize,
+    owned: AtomicBool,
+}
+
+impl Shares {
+    fn new(count: usize, threads: usize) -> Shares {
+        let shares = (0..threads).map(|ix| Share {
+            next: AtomicUsize::new(ix * count / threads),
+            owned: AtomicBool::new(false),
+        });
+        Shares { count, shares: shares.collect(), stopped: AtomicBool::new(false) }
+    }
+
+    /// Runs `f` on the parts of the share of rank `wanted`, or of the next one no thread owns,
+    /// then on what is left of the others.
+    fn run(&self, wanted: usize, f: &(dyn Fn(usize) -> TractResult<()> + Sync)) -> TractResult<()> {
+        let threads = self.shares.len();
+        let from = |first: usize| (0..threads).map(move |ix| (first + ix) % threads);
+        let own = from(wanted)
+            .find(|ix| !self.shares[*ix].owned.swap(true, Ordering::Relaxed))
+            .unwrap_or(wanted % threads);
+        for share in from(own) {
+            let end = (share + 1) * self.count / threads;
+            while !self.stopped.load(Ordering::Relaxed) {
+                let ix = self.shares[share].next.fetch_add(1, Ordering::Relaxed);
+                if ix >= end {
+                    break;
+                }
+                if let Err(e) = f(ix) {
+                    self.stopped.store(true, Ordering::Relaxed);
+                    return Err(e);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Runs `f(0)` to `f(count - 1)` on as many threads as `pool` has, the calling one included, each
-/// taking the next index as it gets free. The first error stops the launch.
+/// taking its share of them first: see [`Shares`]. The first error stops the launch.
 fn run_on_pool(
     pool: &Arc<ThreadPool>,
     count: usize,
@@ -147,19 +200,12 @@ fn run_on_pool(
         return (0..count).try_for_each(f);
     }
     let _engaged = Engaged::enter();
-    let next = AtomicUsize::new(0);
+    let shares = Shares::new(count, threads);
     let helping = AtomicUsize::new(threads - 1);
     let failure: Mutex<Option<TractError>> = Mutex::new(None);
-    let take_parts = || {
-        loop {
-            let ix = next.fetch_add(1, Ordering::Relaxed);
-            if ix >= count {
-                break;
-            }
-            if let Err(e) = f(ix) {
-                next.store(count, Ordering::Relaxed);
-                failure.lock().unwrap().get_or_insert(e);
-            }
+    let take_parts = |wanted: usize| {
+        if let Err(e) = shares.run(wanted, f) {
+            failure.lock().unwrap().get_or_insert(e);
         }
     };
     let linger = TRACT_THREAD_LINGER_US.get();
@@ -169,11 +215,11 @@ fn run_on_pool(
         for _ in 1..threads {
             scope.spawn(|_| {
                 let _engaged = Engaged::enter();
-                take_parts();
+                take_parts(1 + rayon::current_thread_index().unwrap_or(0));
                 helping.fetch_sub(1, Ordering::Release);
             });
         }
-        take_parts();
+        take_parts(0);
         // Leaving the scope puts this thread to sleep if a helper is still at work, which is
         // most often about to end.
         let since = Instant::now();
@@ -218,12 +264,24 @@ pub(crate) fn run_parts<T: Send>(
 #[cfg(all(test, not(target_family = "wasm")))]
 mod tests {
     use super::*;
-    use std::sync::atomic::AtomicBool;
     use tract_data::internal::bail;
 
     fn pool(threads: usize) -> Arc<ThreadPool> {
         let Executor::MultiThread(pool) = Executor::multithread(threads) else { panic!() };
         pool
+    }
+
+    #[test]
+    fn a_thread_takes_its_own_share_first() {
+        let shares = Shares::new(8, 4);
+        let order = Mutex::new(vec![]);
+        let run = |ix: usize| {
+            order.lock().unwrap().push(ix);
+            Ok(())
+        };
+        shares.shares[2].owned.store(true, Ordering::Relaxed);
+        shares.run(2, &run).unwrap();
+        assert_eq!(order.into_inner().unwrap(), [6, 7, 0, 1, 2, 3, 4, 5]);
     }
 
     #[test]
