@@ -1,0 +1,26 @@
+{#
+// vim: set syntax=asm :
+
+    Turns the i32 tile zmm0 .. zmm15, one row of sixteen columns each, to f32: scales it, adds the
+    offsets of the columns if there are any, and applies the floor. zmm16 .. zmm18 are temporaries.
+
+#}
+{{L}}dequantize:
+    vbroadcastss    zmm16,  dword ptr [rdi + 8]
+    vbroadcastss    zmm17,  dword ptr [rdi + 12]
+    mov             rax,    [rdi + 16]
+    {% for row in range(0, 16) %}
+        vcvtdq2ps       zmm{{row}}, zmm{{row}}
+        vmulps          zmm{{row}}, zmm{{row}}, zmm16
+    {% endfor %}
+    test            rax,    rax
+    jz              {{L}}dequantize_floor
+    vmovups         zmm18,  zmmword ptr [rax]
+    {% for row in range(0, 16) %}
+        vaddps          zmm{{row}}, zmm{{row}}, zmm18
+    {% endfor %}
+{{L}}dequantize_floor:
+    {% for row in range(0, 16) %}
+        vmaxps          zmm{{row}}, zmm{{row}}, zmm17
+    {% endfor %}
+    jmp     {{L}}non_linear_loop

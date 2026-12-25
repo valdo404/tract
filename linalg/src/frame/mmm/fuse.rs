@@ -122,8 +122,8 @@ pub enum FusedKerSpec<TI: Copy> {
     // jump_to:add_mat_mul
     AddMatMul { k: usize, pa: *const u8, pb: *const u8, packing: usize },
 
-    // Not in the jump table: no assembly kernel takes it. Without an offset the pointer is null,
-    // without a floor it is -inf.
+    // In the jump table of the assembly kernels that declare it only. Without an offset the pointer
+    // is null, without a floor it is -inf.
     Dequantize { scale: f32, floor: f32, offset: *const f32 },
 }
 

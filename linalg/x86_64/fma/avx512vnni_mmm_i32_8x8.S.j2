@@ -82,7 +82,9 @@ avx512vnni_mmm_i32_8x8_{{suffix}} proc
     mov         [rsp], eax
     ldmxcsr     [rsp]
 
-{% include "dispatcher.j2" %}
+{% set dequantizes = true %}{% include "dispatcher.j2" %}
+
+{% include "i32_8x8_dequantize.j2" %}
 
 {{L}}clear:
     vzeroall

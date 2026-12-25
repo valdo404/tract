@@ -106,7 +106,9 @@ avx512amx_mmm_i32_16x16_{{suffix}} proc
     mov         byte ptr  [rsp + 50], 16   // rows[2]  = 16 (tmm2)
     ldtilecfg   [rsp]
 
-{% include "dispatcher.j2" %}
+{% set dequantizes = true %}{% include "dispatcher.j2" %}
+
+{% include "i32_16x16_dequantize.j2" %}
 
 {{L}}clear:
     // vzeroall only zeros lower-256 of zmm0..15; explicitly zero the full
