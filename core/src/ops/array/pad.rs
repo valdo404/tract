@@ -86,46 +86,60 @@ impl Pad {
         Ok(output.into_tvalue())
     }
 
-    /// Constant padding of a plain, unquantized copy tensor: fill the output
-    /// with the value, then copy the input in as runs spanning the axes from
-    /// the innermost padded one on, which are contiguous on both sides.
+    /// Constant padding of a plain, unquantized copy tensor, row by row across the executor. A
+    /// row spans the axes from the innermost padded one on: past its own padding, it is
+    /// contiguous on both sides.
     fn eval_constant_runs(&self, input: &Tensor, value: &Tensor) -> TractResult<Tensor> {
+        let Some(last) = self.pads.iter().rposition(|&p| p != (0, 0)) else {
+            return Ok(input.clone());
+        };
         let dt = input.datum_type();
         let shape = input.shape();
         let output_shape: TVec<usize> =
             shape.iter().zip(&self.pads).map(|(&d, &(a, b))| d + a + b).collect();
-        let value = value.cast_to_dt(dt)?;
-        let mut output = if value.as_bytes().iter().all(|b| *b == 0) {
-            Tensor::zero_dt(dt, &output_shape)?
-        } else {
-            value.broadcast_scalar_to_shape(&output_shape)?
-        };
-        let Some(last) = self.pads.iter().rposition(|&p| p != (0, 0)) else {
-            return Ok(input.clone());
-        };
-        let size = dt.size_of();
-        let run = shape[last..].iter().product::<usize>() * size;
-        if run == 0 {
+        let mut output = unsafe { Tensor::uninitialized_dt(dt, &output_shape)? };
+        if output.len() == 0 {
             return Ok(output);
         }
-        let out_strides: TVec<usize> =
-            output.strides().iter().map(|&s| s as usize * size).collect();
-        let base = self.pads.iter().zip(&out_strides).map(|(p, s)| p.0 * s).sum::<usize>();
+        let blank = value.cast_to_dt(dt)?.broadcast_scalar_to_shape(&output_shape[last..])?;
+        let blank = blank.as_bytes();
+        let item = output_shape[last + 1..].iter().product::<usize>() * dt.size_of();
+        let (before, run) = (self.pads[last].0 * item, shape[last] * item);
         let src = input.as_bytes();
-        let dst = output.as_bytes_mut();
-        let mut coords: TVec<usize> = tvec!(0; last);
-        for chunk in src.chunks_exact(run) {
-            let at = base + coords.iter().zip(&out_strides).map(|(c, s)| c * s).sum::<usize>();
-            dst[at..][..run].copy_from_slice(chunk);
-            for ax in (0..last).rev() {
-                coords[ax] += 1;
-                if coords[ax] < shape[ax] {
-                    break;
+        let elems = output.len();
+        tract_linalg::multithread::par_chunks_mut(
+            output.as_bytes_mut(),
+            blank.len(),
+            elems,
+            |first, chunk| {
+                for (ix, dst) in chunk.chunks_exact_mut(blank.len()).enumerate() {
+                    let Some(row) = self.input_row(first + ix, &shape[..last]) else {
+                        dst.copy_from_slice(blank);
+                        continue;
+                    };
+                    let (head, tail) = (before, before + run);
+                    dst[..head].copy_from_slice(&blank[..head]);
+                    dst[head..tail].copy_from_slice(&src[row * run..][..run]);
+                    dst[tail..].copy_from_slice(&blank[tail..]);
                 }
-                coords[ax] = 0;
-            }
-        }
+                Ok(())
+            },
+        )?;
         Ok(output)
+    }
+
+    /// The row of the input that goes in row `row` of the output, None if that one is padding.
+    /// `outer` is the shape of the input down to the rows.
+    fn input_row(&self, mut row: usize, outer: &[usize]) -> Option<usize> {
+        let (mut input_row, mut stride) = (0, 1);
+        for (&dim, &(before, after)) in outer.iter().zip(&self.pads).rev() {
+            let padded = before + dim + after;
+            let at = (row % padded).checked_sub(before).filter(|at| *at < dim)?;
+            input_row += at * stride;
+            stride *= dim;
+            row /= padded;
+        }
+        Some(input_row)
     }
 }
 
@@ -287,5 +301,32 @@ mod tests {
         let expected = model.into_runnable()?.run(tvec![input.clone().into()])?;
         let got = decluttered.into_runnable()?.run(tvec![input.into()])?;
         expected[0].close_enough(&got[0], false)
+    }
+
+    #[test]
+    fn constant_padding_by_rows_matches_the_general_one() -> TractResult<()> {
+        let multithread = tract_linalg::multithread::Executor::multithread(3);
+        for (shape, pads) in [
+            (&[2, 3, 4, 5][..], vec![(0, 0), (1, 2), (0, 1), (2, 0)]),
+            (&[2, 3, 4, 5], vec![(1, 0), (0, 0), (2, 1), (0, 0)]),
+            (&[3, 60, 70], vec![(0, 0), (1, 1), (3, 2)]),
+            (&[7], vec![(2, 1)]),
+            (&[4, 0, 3], vec![(0, 1), (2, 1), (1, 0)]),
+            (&[4, 2], vec![(0, 0), (0, 0)]),
+        ] {
+            let len = shape.iter().product::<usize>();
+            let input = Tensor::from_shape(shape, &(0..len as i32).collect::<Vec<_>>())?;
+            for value in [0i32, -7] {
+                let mode = PadMode::Constant(rctensor0(value));
+                let pad = Pad { pads: pads.clone(), mode };
+                let expected = pad.eval_t::<i32>(input.clone().into_tvalue())?;
+                let found = tract_linalg::multithread::multithread_tract_scope(
+                    multithread.clone(),
+                    || pad.eval_constant_runs(&input, &tensor0(value)),
+                )?;
+                assert_eq!(*expected, found, "{shape:?} {pads:?}");
+            }
+        }
+        Ok(())
     }
 }
