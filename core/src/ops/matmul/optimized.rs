@@ -1105,7 +1105,8 @@ impl OptMatMul {
     }
 
     /// Takes in the scale, a single one or one for each column, the offset along n or the floor that
-    /// `succ` applies to dequantized items, in that order, or a chain of them.
+    /// `succ` applies to dequantized items, in that order, or a chain of them. A reshape of the rows
+    /// before `succ` goes after the product.
     fn fuse_in_dequantize(
         &self,
         model: &TypedModel,
@@ -1118,7 +1119,19 @@ impl OptMatMul {
         );
         let (mut scale, mut floor) = (*scale, *floor);
         let (mut scales, mut offset) = (scales.clone(), offset.clone());
-        let slot = node.outputs[0].successors[0].slot;
+        let mut slot = node.outputs[0].successors[0].slot;
+        let mut succ = succ;
+        let reshape = succ.op_as::<IntoShape>();
+        if let Some(reshape) = reshape {
+            rule_if!(reshape.strides == Tensor::natural_strides(&reshape.dims));
+            rule_if!(self.c_n_axis == Some(self.c_fact.rank() - 1));
+            rule_if!(reshape.dims.last().map(|d| d.to_dim()).as_ref() == self.c_fact.shape.last());
+            rule_if!(!model.output_outlets()?.contains(&succ.id.into()));
+            rule_if_let!([next] = &*succ.outputs[0].successors);
+            slot = next.slot;
+            succ = model.node(next.node);
+        }
+        let shape = model.outlet_fact(succ.inputs[slot])?.shape.clone();
         let steps: TVec<(BinOp, OutletId)> = if let Some(chain) = succ.op_as::<OptBinChain>() {
             rule_if!(slot == 0);
             chain.steps.iter().map(|s| s.linalg_op).zip(succ.inputs[1..].iter().copied()).collect()
@@ -1135,19 +1148,22 @@ impl OptMatMul {
             rule_if_some!(binop = binop);
             tvec!((binop, succ.inputs[1 - slot]))
         };
-        rule_if!(succ.outputs[0].fact.shape == self.c_fact.shape);
+        rule_if!(succ.outputs[0].fact.shape == shape);
+        let n_axis = if reshape.is_some() { Some(shape.rank() - 1) } else { self.c_n_axis };
         let mut others = tvec!();
         for (binop, other) in steps {
             let fact = model.outlet_fact(other)?;
-            rule_if!(fact.datum_type == f32::datum_type() && other.node != node.id);
+            rule_if!(fact.datum_type == f32::datum_type() && other != succ.inputs[slot]);
             let input = node.inputs.len() + others.len();
             let is_scalar = fact.shape.volume().is_one();
-            let by_col = self.c_n_axis.filter(|&axis| {
-                fact.shape.rank() == self.c_fact.rank()
-                    && fact.shape[axis] == self.c_fact.shape[axis]
+            let by_col = n_axis.filter(|&axis| {
+                fact.shape.rank() == shape.rank()
+                    && fact.shape[axis] == shape[axis]
                     && fact.shape[axis] == fact.shape.volume()
             });
-            let by_col = by_col.map(|axis| (input, MapOutputAxisToInput(tvec!((axis, axis)))));
+            let by_col = by_col.zip(self.c_n_axis);
+            let by_col =
+                by_col.map(|(axis, c_axis)| (input, MapOutputAxisToInput(tvec!((c_axis, axis)))));
             match binop {
                 BinOp::Mul => {
                     let first = scale.is_none() && scales.is_none();
@@ -1175,9 +1191,18 @@ impl OptMatMul {
         let others = patch.taps(model, &others)?;
         let mut new_op = self.clone();
         let dequantize = new_op.micro_ops.len() - 2;
-        new_op.micro_ops.remove(dequantize);
-        let spec = ProtoFusedSpec::Dequantize { scale, scales, offset, floor };
-        new_op.fuse_op(model, node, patch, vec![spec], &others)
+        new_op.micro_ops[dequantize] = ProtoFusedSpec::Dequantize { scale, scales, offset, floor };
+        new_op.update_trivial_path();
+        let mut inputs = patch.taps(model, &node.inputs)?;
+        inputs.extend(others);
+        let output = if let Some(reshape) = reshape {
+            let product = patch.wire_node(&node.name, new_op, &inputs)?;
+            patch.wire_node(&succ.name, reshape.clone(), &product)?
+        } else {
+            patch.wire_node(&succ.name, new_op, &inputs)?
+        };
+        patch.shunt_outside(model, succ.id.into(), output[0])?;
+        Ok(Some(patch))
     }
 
     fn fuse_op(
@@ -1354,6 +1379,49 @@ mod tests {
         }
         if tract_linalg::isa::native().has(tract_linalg::isa::Isa::X86_64AmxInt8) {
             ensure!(fused == 13);
+        }
+        Ok(())
+    }
+
+    /// The rows of a product are often those of several axes, back to them before the floats.
+    #[test]
+    fn dequantization_is_fused_through_a_reshape_of_rows() -> TractResult<()> {
+        const M: usize = 64;
+        for (shape, fused) in
+            [(&[4, 16, N][..], true), (&[2, 2, 16, N], true), (&[M, 2, N / 2], false)]
+        {
+            let mut model = dequantized(&[], M, &[1, N])?;
+            let product = model.output_outlets()?[0];
+            let to = shape.iter().map(|d| d.to_dim()).collect();
+            let reshape = AxisOp::Reshape(0, tvec!(M.to_dim(), N.to_dim()), to);
+            let mut wire = model.wire_node("reshape", reshape, &[product])?[0];
+            let n = *shape.last().unwrap();
+            let mut by_column = vec![1; shape.len()];
+            *by_column.last_mut().unwrap() = n;
+            let scales = (0..n).map(|i| 0.001 + i as f32 * 0.0001).collect::<Vec<_>>();
+            let scales = Tensor::from_shape(&by_column, &scales)?.into_tvalue();
+            // The reshape would be moved after a constant.
+            let by_columns = model.add_source("by column", f32::fact(&by_column))?;
+            wire = model.wire_node("mul", mul(), &[wire, by_columns])?[0];
+            let bias = (0..n).map(|i| i as f32 - 20.).collect::<Vec<_>>();
+            let bias = model.add_const("biases", Tensor::from_shape(&by_column, &bias)?)?;
+            wire = model.wire_node("add", add(), &[wire, bias])?[0];
+            model.select_output_outlets(&[wire])?;
+            let a = (0..M * K).map(|i| ((i * 17 % 251) as i32 - 125) as i8).collect::<Vec<_>>();
+            let a = Tensor::from_shape(&[M, K], &a)?.into_tvalue();
+            let inputs = tvec!(a, tensor2(&[[0.0013f32]]).into_tvalue(), scales);
+            let expected = model.clone().into_runnable()?.run(inputs.clone())?;
+            let optimized = model.into_optimized()?;
+            let product = optimized.nodes.iter().find_map(|n| n.op_as::<OptMatMul>()).unwrap();
+            let takes_them = matches!(
+                product.dequantize(),
+                Some(ProtoFusedSpec::Dequantize { scales: Some(_), offset: Some(_), .. })
+            );
+            if tract_linalg::isa::native().has(tract_linalg::isa::Isa::X86_64AmxInt8) {
+                ensure!(takes_them == fused);
+            }
+            let found = optimized.into_runnable()?.run(inputs)?;
+            found[0].close_enough(&expected[0], Approximation::Exact)?;
         }
         Ok(())
     }
