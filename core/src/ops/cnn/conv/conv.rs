@@ -25,6 +25,7 @@ use crate::ops::matmul::optimized::MapOutputAxisToInput;
 use crate::ops::matmul::optimized::MatMulOperand;
 use crate::ops::matmul::pack::{OptMatMulPack, OptSimpleMatMulPack};
 use crate::ops::matmul::quant::wire_ensure_q8_flavour;
+use crate::ops::matmul::sum_i8::SumI8;
 use crate::ops::nn::Reduce;
 
 use super::depth_wise::DepthWise;
@@ -287,13 +288,15 @@ impl Conv {
         )?[0];
 
         let g_o_ihw = self.wire_kernel_as_g_o_ihw(model, name, kernel)?;
-        let g_o_ihw_as_i32 =
-            model.wire_node(format!("{name}.kernel_as_i32"), cast(i32::datum_type()), &g_o_ihw)?;
-        let sum_ker_g_c_k = model.wire_node(
-            format!("{name}.sum_ker_g_c_k"),
-            Reduce::new(tvec!(2), ops::nn::Reducer::Sum),
-            &g_o_ihw_as_i32,
-        )?;
+        let kernel_dt = model.outlet_fact(g_o_ihw[0])?.datum_type;
+        let sum_ker_g_c_k = if kernel_dt.unquantized() == i8::datum_type() {
+            model.wire_node(format!("{name}.sum_ker_g_c_k"), SumI8 { axis: 2 }, &g_o_ihw)?
+        } else {
+            let as_i32 = cast(i32::datum_type());
+            let as_i32 = model.wire_node(format!("{name}.kernel_as_i32"), as_i32, &g_o_ihw)?;
+            let sum = Reduce::new(tvec!(2), ops::nn::Reducer::Sum);
+            model.wire_node(format!("{name}.sum_ker_g_c_k"), sum, &as_i32)?
+        };
         let sum_ker_a_g_c =
             model.wire_node(format!("{name}.rm_k"), AxisOp::Rm(2), &sum_ker_g_c_k)?;
         // align sum_A from G,C to "C" shape: N,HW,G,C (or N,G,C,HW)

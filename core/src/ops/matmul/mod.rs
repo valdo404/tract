@@ -3,6 +3,7 @@ pub mod de_block_quant;
 pub mod optimized;
 pub mod pack;
 pub mod quant;
+pub(crate) mod sum_i8;
 
 use crate::internal::*;
 
