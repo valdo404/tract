@@ -1,13 +1,9 @@
 use tract_nnef::internal::*;
-use tract_nnef::prelude::tract_itertools::Itertools;
-use tract_nnef::tract_ndarray::{Array2, Array4, ArrayView2, ArrayView4, ArrayViewMut2, Ix4, s};
+use tract_nnef::tract_ndarray::{Array4, ArrayView4, Ix4, s};
 
-tract_core::declare_knob!(
-    global TRACT_FLASH_SDPA_ST,
-    bool,
-    false,
-    "Force single-threaded flash SDPA (disable per-head rayon parallelism)."
-);
+mod attend;
+
+use attend::{Head, Sight, attend};
 
 /// Tract operator wrapper.
 #[derive(Clone, Debug, PartialEq)]
@@ -179,162 +175,54 @@ impl FlashSdpaOp {
         v: ArrayView4<f32>,
         mask: Option<ArrayView4<f32>>,
     ) -> Array4<f32> {
-        self.flash_attention_gqa_impl(q, k, v, mask, false)
-    }
-
-    fn flash_attention_gqa_impl(
-        &self,
-        q: ArrayView4<f32>,
-        k: ArrayView4<f32>,
-        v: ArrayView4<f32>,
-        mask: Option<ArrayView4<f32>>,
-        pv_strided: bool,
-    ) -> Array4<f32> {
         let (batch_size, num_q_heads, q_len, head_dim) = q.dim();
-        let (_, num_kv_heads, _, _) = k.dim();
+        let (_, num_kv_heads, kv_len, _) = k.dim();
         let group_size = num_q_heads / num_kv_heads;
-
-        let mut out = Array4::<f32>::zeros((batch_size, num_q_heads, q_len, head_dim));
-
-        // One independent task per (batch, q-head). Heads share only read-only Q/K/V
-        // and write disjoint output slices, so this is embarrassingly parallel.
-        let tasks: Vec<(usize, usize)> =
-            (0..batch_size).flat_map(|b| (0..num_q_heads).map(move |qh| (b, qh))).collect();
-        let compute = |&(b, qh): &(usize, usize)| {
-            self.attend_one_head(b, qh, qh / group_size, q, k, v, mask.as_ref(), pv_strided)
-        };
-
-        let results: Vec<Array2<f32>> = if Self::should_thread(tasks.len()) {
-            #[cfg(not(target_family = "wasm"))]
-            {
-                use rayon::prelude::*;
-                tasks.par_iter().map(compute).collect()
-            }
-            #[cfg(target_family = "wasm")]
-            {
-                tasks.iter().map(compute).collect()
-            }
-        } else {
-            tasks.iter().map(compute).collect()
-        };
-
-        for (&(b, qh), head_out) in tasks.iter().zip(results) {
-            out.slice_mut(s!(b, qh, .., ..)).assign(&head_out);
-        }
-        out
-    }
-
-    /// Whether to spread the per-head tasks across cores (rayon's global pool).
-    /// Off for a single task, on wasm (no thread spawn), or when `TRACT_FLASH_SDPA_ST` is set.
-    fn should_thread(num_tasks: usize) -> bool {
-        num_tasks > 1 && cfg!(not(target_family = "wasm")) && !TRACT_FLASH_SDPA_ST.get()
-    }
-
-    /// Flash-attention for a single (batch, q-head) pair. Returns O of shape
-    /// `[q_len, head_dim]`. Pure function of the read-only Q/K/V/mask views, so it
-    /// is safe to call concurrently for distinct heads.
-    #[allow(clippy::too_many_arguments)]
-    fn attend_one_head(
-        &self,
-        b: usize,
-        qh: usize,
-        kvh: usize,
-        q: ArrayView4<f32>,
-        k: ArrayView4<f32>,
-        v: ArrayView4<f32>,
-        mask: Option<&ArrayView4<f32>>,
-        pv_strided: bool,
-    ) -> Array2<f32> {
-        let (_, _, q_len, head_dim) = q.dim();
-        let kv_len = k.dim().2;
         let scale = self.scale.unwrap_or((head_dim as f32).recip().sqrt());
 
-        let block_kv_len = 32;
-        let block_q_len = 32;
-
-        let mb = b.min(mask.map(|m| m.shape()[0] - 1).unwrap_or(0));
-        let mh = qh.min(mask.map(|m| m.shape()[1] - 1).unwrap_or(0));
-
-        let mut out = Array2::<f32>::zeros((q_len, head_dim));
-        let mut l = vec![0f32; q_len];
-        let mut m = vec![f32::NEG_INFINITY; q_len];
-        for kbix in 0..kv_len.div_ceil(block_kv_len) {
-            for qbix in 0..q_len.div_ceil(block_q_len) {
-                let kv_range = (kbix * block_kv_len)..((kbix + 1) * block_kv_len).min(kv_len);
-                let q_range = (qbix * block_q_len)..((qbix + 1) * block_q_len).min(q_len);
-                if let Some(mask) = mask
-                    && mask
-                        .slice(s!(mb, mh, q_range.clone(), kv_range.clone()))
-                        .iter()
-                        .all(|x| *x < -65503.0)
-                {
-                    continue;
-                }
-                let m = &mut m[q_range.clone()];
-                let l = &mut l[q_range.clone()];
-                let qblock: ArrayView2<f32> = q.slice(s!(b, qh, q_range.clone(), ..));
-                let kblock: ArrayView2<f32> = k.slice(s!(b, kvh, kv_range.clone(), ..));
-                let vblock: ArrayView2<f32> = v.slice(s!(b, kvh, kv_range.clone(), ..));
-                let mut oblock: ArrayViewMut2<f32> = out.slice_mut(s!(q_range.clone(), ..));
-                // Sij <- QiKTj
-                let mut s = qblock.dot(&kblock.t()) * scale;
-                if let Some(mask) = mask {
-                    s += &mask.slice(s!(mb, mh, q_range.clone(), kv_range.clone()));
-                } else if self.causal {
-                    let mask =
-                        Array2::from_elem((q_range.len(), kv_range.len()), f32::NEG_INFINITY);
-                    let mask = mask.triu(
-                        q_range.start as isize - kv_range.start as isize - q_len as isize
-                            + kv_len as isize
-                            + 1,
-                    );
-                    s += &mask;
-                };
-                let tile_m: Vec<f32> = s
-                    .rows()
-                    .into_iter()
-                    .map(|row| row.iter().copied().map(float_ord::FloatOrd).max().unwrap().0)
-                    .collect_vec();
-                for (row_ix, max) in tile_m.iter().enumerate() {
-                    if max.is_finite() {
-                        s.row_mut(row_ix).iter_mut().for_each(|x| *x -= max);
-                    }
-                }
-                // Sij <- exp(Sij * scale - max_of_row)
-                s.mapv_inplace(f32::exp);
-                let tile_l = s.sum_axis(tract_ndarray::Axis(1)).insert_axis(tract_ndarray::Axis(1));
-                // m_new = max(maxes, row_maxs)
-                let m_new = (0..q_range.len()).map(|i| m[i].max(tile_m[i])).collect_vec();
-                // l_new = exp(m[i] - m_new[i]) * l[i] + exp(tile_m[i] - m_new[i]) * tile_l[i]
-                let l_new = (0..q_range.len())
-                    .map(|i| {
-                        (m[i] - m_new[i]).exp() * l[i]
-                            + (tile_m[i] - m_new[i]).exp() * tile_l[(i, 0)]
-                    })
-                    .collect_vec();
-                // P·V as one contiguous tile GEMM (s: [q,kv] · vblock: [kv,d]) instead of
-                // `head_dim` strided column dots; then rescale each row with the online-softmax
-                // factors. `pv_strided` keeps the old per-column path for A/B benching only.
-                let sv_tile = if pv_strided { None } else { Some(s.dot(&vblock)) };
-                for i in 0..q_range.len() {
-                    let r_l_new = l_new[i].recip();
-                    let mul_o = ((m[i] - m_new[i]).exp()) * l[i] * r_l_new;
-                    let mul_sv = ((tile_m[i] - m_new[i]).exp()) * r_l_new;
-                    if let Some(sv_tile) = &sv_tile {
-                        for j in 0..head_dim {
-                            oblock[(i, j)] = oblock[(i, j)] * mul_o + sv_tile[(i, j)] * mul_sv;
-                        }
-                    } else {
-                        for j in 0..head_dim {
-                            let sv = s.row(i).dot(&vblock.column(j));
-                            oblock[(i, j)] = oblock[(i, j)] * mul_o + sv * mul_sv;
-                        }
-                    }
-                }
-                l.copy_from_slice(&l_new);
-                m.copy_from_slice(&m_new);
-            }
+        let mut out = Array4::<f32>::zeros((batch_size, num_q_heads, q_len, head_dim));
+        let head_len = q_len * head_dim;
+        if out.is_empty() {
+            return out;
         }
+        // Heads only share what they read. The keys, then the values, are what takes time to go
+        // through.
+        let work = 2 * batch_size * num_q_heads * q_len * kv_len * head_dim;
+        let heads = out.as_slice_mut().unwrap();
+        let run = |first: usize, heads: &mut [f32]| {
+            for (ix, out) in heads.chunks_exact_mut(head_len).enumerate() {
+                let (b, qh) = ((first + ix) / num_q_heads, (first + ix) % num_q_heads);
+                let queries = q.slice(s!(b, qh, .., ..));
+                let keys = k.slice(s!(b, qh / group_size, .., ..));
+                let values = v.slice(s!(b, qh / group_size, .., ..));
+                let mask = mask.as_ref().map(|m| {
+                    m.slice(s!(b.min(m.shape()[0] - 1), qh.min(m.shape()[1] - 1), .., ..))
+                });
+                // Nothing to copy unless a caller has them in another order.
+                let (queries, keys, values) = (
+                    queries.as_standard_layout(),
+                    keys.as_standard_layout(),
+                    values.as_standard_layout(),
+                );
+                let mask = mask.as_ref().map(|m| m.as_standard_layout());
+                let sight = match &mask {
+                    Some(mask) => Sight::Mask(mask.as_slice().unwrap()),
+                    None if self.causal => Sight::UpTo(kv_len as isize - q_len as isize + 1),
+                    None => Sight::All,
+                };
+                let head = Head {
+                    keys: keys.as_slice().unwrap(),
+                    values: values.as_slice().unwrap(),
+                    dim: head_dim,
+                    len: kv_len,
+                    scale,
+                };
+                attend(&head, queries.as_slice().unwrap(), &sight, out);
+            }
+            Ok(())
+        };
+        tract_core::tract_linalg::multithread::par_chunks_mut(heads, head_len, work, run)
+            .expect("no head fails");
         out
     }
 }
@@ -402,6 +290,25 @@ mod tests {
         Ok(())
     }
 
+    /// A prompt read in two parts: each query sees the past, and the new positions up to its own.
+    #[test]
+    fn causal_is_the_mask_it_stands_for() -> TractResult<()> {
+        let (hq, hkv, sq, sk, d) = (4, 2, 20, 53, 40);
+        let q = Array4::from_shape_vec((1, hq, sq, d), rng(hq * sq * d, 7))?;
+        let k = Array4::from_shape_vec((1, hkv, sk, d), rng(hkv * sk * d, 8))?;
+        let v = Array4::from_shape_vec((1, hkv, sk, d), rng(hkv * sk * d, 9))?;
+        let mask = Array4::from_shape_fn((1, 1, sq, sk), |(_, _, q, k)| {
+            if k <= sk - sq + q { 0. } else { f32::NEG_INFINITY }
+        });
+        let run = |causal: bool, mask: Option<ArrayView4<f32>>| {
+            let op = FlashSdpaOp { causal, scale: None };
+            op.flash_attention_gqa(q.view(), k.view(), v.view(), mask)
+        };
+        let (causal, masked) = (run(true, None), run(false, Some(mask.view())));
+        let (causal, masked) = (causal.into_dyn().into_tensor(), masked.into_dyn().into_tensor());
+        causal.close_enough(&masked, Approximation::Close)
+    }
+
     #[test]
     fn flash_sdpa_eval_f16_matches_f32() -> TractResult<()> {
         let (b, hq, hkv, sq, sk, d) = (1usize, 4, 2, 1, 33, 8);
@@ -436,69 +343,6 @@ mod tests {
         let max_abs =
             got.iter().zip(via_f16.iter()).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
         ensure!(max_abs < 5e-3, "f16 flash eval diverges from f32: {max_abs}");
-        Ok(())
-    }
-
-    // A/B the P·V step (tile GEMM vs strided per-column dot) across the microbench
-    // shape AND the real Llama-3.2-1B PP512 prefill shape (causal, GQA 32q/8kv).
-    //   cargo test -p tract-transformers --release bench_flash_sdpa_pv -- --ignored --nocapture
-    #[test]
-    #[ignore]
-    fn bench_flash_sdpa_pv() -> TractResult<()> {
-        use std::time::Instant;
-        // (label, hq, hkv, sq, sk, d, causal)
-        let shapes = [
-            (
-                "microbench    non-causal Hq8  Hkv8 S512 D64",
-                8usize,
-                8usize,
-                512usize,
-                512usize,
-                64usize,
-                false,
-            ),
-            ("llama-3.2-1B  causal     Hq32 Hkv8 S512 D64", 32, 8, 512, 512, 64, true),
-        ];
-        for (label, hq, hkv, sq, sk, d, causal) in shapes {
-            let q = Array4::from_shape_vec((1, hq, sq, d), rng(hq * sq * d, 1))?;
-            let k = Array4::from_shape_vec((1, hkv, sk, d), rng(hkv * sk * d, 2))?;
-            let v = Array4::from_shape_vec((1, hkv, sk, d), rng(hkv * sk * d, 3))?;
-            let op = FlashSdpaOp { causal, scale: None };
-            let bench = |strided: bool| -> f64 {
-                for _ in 0..2 {
-                    std::hint::black_box(op.flash_attention_gqa_impl(
-                        q.view(),
-                        k.view(),
-                        v.view(),
-                        None,
-                        strided,
-                    ));
-                }
-                let mut best = f64::MAX;
-                for _ in 0..8 {
-                    let t = Instant::now();
-                    for _ in 0..3 {
-                        std::hint::black_box(op.flash_attention_gqa_impl(
-                            q.view(),
-                            k.view(),
-                            v.view(),
-                            None,
-                            strided,
-                        ));
-                    }
-                    best = best.min(t.elapsed().as_secs_f64() / 3.0);
-                }
-                best * 1e3
-            };
-            let strided = bench(true);
-            let gemm = bench(false);
-            println!(
-                "{label}: strided {strided:7.3} ms -> gemm {gemm:7.3} ms  ({:.2}x)  [per-layer; x16 layers = {:.1} -> {:.1} ms total SDPA]",
-                strided / gemm,
-                strided * 16.0,
-                gemm * 16.0,
-            );
-        }
         Ok(())
     }
 }
