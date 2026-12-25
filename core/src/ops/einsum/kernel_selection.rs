@@ -459,4 +459,52 @@ mod ggml_weights {
         }
         Ok(())
     }
+
+    /// Asked for, and only then, the integer kernels take Q4_0 weights, one column or many.
+    #[test]
+    fn q40_in_integers_on_request() -> TractResult<()> {
+        let is_int8 = |name: &str| name.contains("_q40_16x");
+        if !tract_linalg::MmmDispatch::native().runnable().iter().any(|k| is_int8(k.name())) {
+            return Ok(());
+        }
+        let (k, n) = (512, 72);
+        let w: Vec<f32> = (0..n * k).map(|i| ((i * 13 % 29) as f32 - 14.0) / 14.0).collect();
+        let q = Arc::new(Q4_0.quant_f32(&w)?);
+        for on in [false, true] {
+            let mut model = TypedModel::default();
+            let s = model.symbols.sym("S");
+            let x = model.add_source("x", f32::fact(dims![s, k]))?;
+            let fact = BlockQuantFact::new(Box::new(Q4_0), tvec!(1, n, k));
+            let w = BlockQuantStorage::new(Box::new(Q4_0), n, k, q.clone())?
+                .into_tensor_with_shape(f32::datum_type(), &[1, n, k]);
+            let konst = Const::new_with_exotic_fact(w.into_arc_tensor(), Box::new(fact))?;
+            let w = model.wire_node("w", konst, &[])?[0];
+            let op = EinSum::new("mk,gnk->mn".parse()?, f32::datum_type());
+            let out = model.wire_node("mm", op, &[x, w])?;
+            model.select_output_outlets(&out)?;
+            let scope = tract_data::knobs::KnobScope::for_prepare([(
+                "TRACT_Q40_INT8",
+                if on { "true" } else { "false" },
+            )])?;
+            let model = scope.enter(|| model.into_optimized())?;
+            let mm =
+                model.nodes().iter().find_map(|n| n.op_as::<OptMatMul>()).context("OptMatMul")?;
+            let names = mm.mmm.iter().map(|m| m.name().to_string()).collect::<Vec<_>>();
+            ensure!(names.iter().all(|n| is_int8(n) == on), "{on}: {names:?}");
+            ensure!(!on || mm.mmm.iter().map(|m| m.nr() == 1).eq([true, false]), "{names:?}");
+            let model = model.into_runnable()?;
+            for m in [1, 3, 17] {
+                let x: Vec<f32> = (0..m * k).map(|i| ((i * 7 % 23) as f32 - 11.0) / 11.0).collect();
+                let x = tensor1(&x).into_shape(&[m, k])?;
+                let reference = matmul(m, k, Q4_0.dequant_f32(&q)?.into_shape(&[1, n, k])?, None)?
+                    .into_runnable()?
+                    .run(tvec!(x.clone().into_tvalue()))?;
+                let got = model.run(tvec!(x.into_tvalue()))?;
+                // Half a step of 1/127 at most by activation, spread evenly: 0.0023 rms, by
+                // weights of 0.6 rms, over 512 of them, is 0.03 rms. Four times that.
+                got[0].close_enough(&reference[0], Approximation::Custom(0.12, 0., 0.))?;
+            }
+        }
+        Ok(())
+    }
 }

@@ -61,6 +61,10 @@ pub trait MatMatMul: Debug + dyn_clone::DynClone + Send + Sync + std::any::Any {
     /// silently skips the kernel's tests as well.
     fn preference(&self) -> isize;
 
+    /// Whether [`MmmDispatch::suitable`] may offer the kernel with this packing: not one that is
+    /// there for the tests only, nor one that rounds its inputs more than was asked for.
+    fn selectable(&self, packing: usize) -> bool;
+
     /// Whether a machine with this instruction set could execute the kernel: the architecture is
     /// the one it is written for, and the set offers every feature it declares. Takes the machine
     /// rather than reading the host, so the same question serves dispatch and an audit of what
@@ -162,6 +166,10 @@ impl<K: MatMatMulKer> MatMatMul for K {
 
     fn preference(&self) -> isize {
         MatMatMulKer::preference(self)
+    }
+
+    fn selectable(&self, packing: usize) -> bool {
+        MatMatMulKer::selectable(self, packing)
     }
 
     fn runnable_on(&self, isa: &crate::isa::IsaSet) -> bool {

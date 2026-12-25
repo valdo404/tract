@@ -11,6 +11,7 @@ mod ln;
 mod max;
 mod min;
 mod panel_extract;
+mod q40_dot;
 mod rms_norm;
 mod silu;
 mod silu_fused;

@@ -81,6 +81,8 @@ pub mod min;
 #[cfg(target_arch = "x86_64")]
 pub mod pack;
 pub mod panel_extract;
+#[cfg(target_arch = "x86_64")]
+pub mod q40_dot;
 pub mod rms_norm;
 pub mod softmax;
 mod softmax_rows;
