@@ -5,6 +5,7 @@
 //! which the packing of the activations computes once by block and column.
 
 use std::alloc::Layout;
+use std::ops::Range;
 
 use super::*;
 use crate::mmm::{PackedExoticFact, PackedMatrixStorage};
@@ -102,13 +103,11 @@ pub const fn activation_block_bytes(r: usize) -> usize {
 /// A block with an infinity or a NaN has a NaN for scale, so that the product has one as well.
 #[inline(always)]
 fn quantize_block(values: &[f32; BLOCK], quant: &mut [i8; BLOCK]) -> f32 {
-    let mut max = 0f32;
-    let mut poison = 0f32;
-    for v in values {
-        max = if v.abs() > max { v.abs() } else { max };
-        poison += v * 0.;
-    }
-    if poison.is_nan() {
+    // The bits of positive floats are in the order of the floats, infinity and the NaNs above all.
+    // Integers, for the compiler to be free to look for the maximum in several lanes.
+    let max = values.iter().fold(0, |max, v| max.max(v.to_bits() & 0x7fff_ffff));
+    let max = f32::from_bits(max);
+    if !max.is_finite() {
         *quant = [1; BLOCK];
         return f32::NAN;
     }
@@ -171,14 +170,20 @@ struct Source<T> {
 }
 
 #[inline(always)]
-unsafe fn pack_activations<T: Activation>(src: &Source<T>, r: usize, dst: *mut u8) {
+unsafe fn pack_activations<T: Activation>(
+    src: &Source<T>,
+    r: usize,
+    panels: Range<usize>,
+    dst: *mut u8,
+) {
     let mut values = [0f32; BLOCK];
     let mut quant = [0i8; BLOCK];
     let blocks = src.k.div_ceil(BLOCK);
-    for panel in 0..src.mn.div_ceil(r) {
+    for panel in panels.clone() {
         for b in 0..blocks {
             unsafe {
-                let dst = dst.add((panel * blocks + b) * activation_block_bytes(r));
+                let dst =
+                    dst.add(((panel - panels.start) * blocks + b) * activation_block_bytes(r));
                 let k0 = b * BLOCK;
                 for col in 0..r.min(src.mn - panel * r) {
                     let ptr = src
@@ -202,8 +207,13 @@ unsafe fn pack_activations<T: Activation>(src: &Source<T>, r: usize, dst: *mut u
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma,f16c")]
-unsafe fn pack_activations_avx2<T: Activation>(src: &Source<T>, r: usize, dst: *mut u8) {
-    unsafe { pack_activations(src, r, dst) }
+unsafe fn pack_activations_avx2<T: Activation>(
+    src: &Source<T>,
+    r: usize,
+    panels: Range<usize>,
+    dst: *mut u8,
+) {
+    unsafe { pack_activations(src, r, panels, dst) }
 }
 
 /// Activations, in `dt`, rounded to 8 bits by blocks of 32 `k` of a column.
@@ -223,9 +233,11 @@ impl PackedQ8Activations {
         t: &TensorView,
         k_axis: usize,
         mn_axis: usize,
-        dst: *mut u8,
-    ) {
-        unsafe {
+        dst: &mut [u8],
+    ) -> TractResult<()> {
+        let panel_bytes = t.shape()[k_axis].div_ceil(BLOCK) * activation_block_bytes(self.r);
+        let elements = t.shape()[k_axis] * t.shape()[mn_axis];
+        crate::multithread::par_chunks_mut(dst, panel_bytes, elements, |first, dst| unsafe {
             let src = Source {
                 ptr: t.as_ptr_unchecked::<T>(),
                 k_stride: t.strides()[k_axis],
@@ -233,15 +245,19 @@ impl PackedQ8Activations {
                 k: t.shape()[k_axis],
                 mn: t.shape()[mn_axis],
             };
+            let panels = first..first + dst.len() / panel_bytes;
+            let dst = dst.as_mut_ptr();
             #[cfg(target_arch = "x86_64")]
             if is_x86_feature_detected!("avx2")
                 && is_x86_feature_detected!("fma")
                 && is_x86_feature_detected!("f16c")
             {
-                return pack_activations_avx2(&src, self.r, dst);
+                pack_activations_avx2(&src, self.r, panels, dst);
+                return Ok(());
             }
-            pack_activations(&src, self.r, dst)
-        }
+            pack_activations(&src, self.r, panels, dst);
+            Ok(())
+        })
     }
 }
 
@@ -271,11 +287,13 @@ impl MMMInputFormat for PackedQ8Activations {
         if mn % self.r != 0 {
             blob.as_bytes_mut()[(panels - 1) * panel_bytes..].fill(0);
         }
-        unsafe {
-            match self.dt {
-                DatumType::F32 => self.pack::<f32>(t, k_axis, mn_axis, blob.as_mut_ptr()),
-                DatumType::F16 => self.pack::<f16>(t, k_axis, mn_axis, blob.as_mut_ptr()),
-                dt => bail!("Activations in {dt:?} can not be rounded to 8 bits"),
+        if k * mn > 0 {
+            unsafe {
+                match self.dt {
+                    DatumType::F32 => self.pack::<f32>(t, k_axis, mn_axis, blob.as_bytes_mut())?,
+                    DatumType::F16 => self.pack::<f16>(t, k_axis, mn_axis, blob.as_bytes_mut())?,
+                    dt => bail!("Activations in {dt:?} can not be rounded to 8 bits"),
+                }
             }
         }
         Ok(Box::new(EagerPackedInput {
@@ -375,6 +393,30 @@ pub unsafe fn run<const MR: usize, const NR: usize>(
 #[cfg(test)]
 mod test {
     use super::*;
+
+    #[cfg(feature = "multithread-mm")]
+    #[test]
+    fn activations_pack_alike_on_any_number_of_threads() -> TractResult<()> {
+        use crate::multithread::{Executor, multithread_tract_scope};
+        let (mn, k) = (83, 2048 + 7);
+        let values = (0..mn * k).map(|i| ((i * 37) % 1013) as f32 - 500.).collect_vec();
+        let input = Tensor::from_shape(&[mn, k], &values)?;
+        let format = PackedQ8Activations::new(f32::datum_type(), 8);
+        let pack = |executor| {
+            multithread_tract_scope(executor, || format.prepare_one(&input, 1, 0))
+                .map(|p| p.downcast_ref::<EagerPackedInput>().unwrap().packed.as_bytes().to_vec())
+        };
+        let alone = pack(Executor::SingleThread)?;
+        ensure!(alone == pack(Executor::multithread(3))?);
+        // The scale of the last column of the first panel, then that of the first of the second.
+        let scale = |col: usize| {
+            values[col * k..][..BLOCK].iter().fold(0f32, |max, v| max.max(v.abs())) / 127.
+        };
+        let panel = (k.div_ceil(BLOCK)) * activation_block_bytes(8);
+        let read = |at: usize| f32::from_le_bytes(alone[at..][..4].try_into().unwrap());
+        ensure!((read(7 * 4), read(panel)) == (scale(7), scale(8)));
+        Ok(())
+    }
 
     #[test]
     fn weights_are_read_back() -> TractResult<()> {
