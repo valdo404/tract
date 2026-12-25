@@ -36,6 +36,34 @@ impl<'a> LinearCostModel<'a> {
         coeffs[0] * padded_work + coeffs[1] * n_tiles + coeffs[2] + self.restream * a_restream
     }
 
+    /// The seconds that the model predicts for the fastest of the `suitable` kernels it knows.
+    pub fn best_time(&self, suitable: &[Suitable], m: usize, k: usize, n: usize) -> Option<f32> {
+        self.fastest(suitable, m, k, n).map(|(time, _)| time)
+    }
+
+    fn fastest(
+        &self,
+        suitable: &[Suitable],
+        m: usize,
+        k: usize,
+        n: usize,
+    ) -> Option<(f32, &'a str)> {
+        suitable
+            .iter()
+            .filter_map(|(mmm, _, _)| {
+                // nr==1 (matrix-vector) kernels are weighed only for the mmv path
+                // (n==1). For n>=2 they are excluded, else a degenerate shape can be
+                // handed a nr==1 kernel that pads N catastrophically.
+                if mmm.nr() == 1 && n != 1 {
+                    return None;
+                }
+                let ix = self.kernels.iter().position(|name| *name == mmm.name())?;
+                let t = self.predicted(ix, m, k, n, mmm.mr(), mmm.nr());
+                Some((t, self.kernels[ix]))
+            })
+            .min_by(|a, b| order_f(a.0, b.0))
+    }
+
     /// The fitted kernel this model predicts fastest among `suitable`, by name. The name comes
     /// from the model's own table rather than the list, so a tier can pass it on as its answer.
     pub fn preferred(
@@ -46,21 +74,7 @@ impl<'a> LinearCostModel<'a> {
         n: Option<usize>,
     ) -> Option<&'a str> {
         if let (Some(m), Some(k), Some(n)) = (m, k, n) {
-            let best = suitable
-                .iter()
-                .filter_map(|(mmm, _, _)| {
-                    // nr==1 (matrix-vector) kernels are weighed only for the mmv path
-                    // (n==1). For n>=2 they are excluded, else a degenerate shape can be
-                    // handed a nr==1 kernel that pads N catastrophically.
-                    if mmm.nr() == 1 && n != 1 {
-                        return None;
-                    }
-                    let ix = self.kernels.iter().position(|name| *name == mmm.name())?;
-                    let t = self.predicted(ix, m, k, n, mmm.mr(), mmm.nr());
-                    Some((t, self.kernels[ix]))
-                })
-                .min_by(|a, b| order_f(a.0, b.0))
-                .map(|(_, name)| name);
+            let best = self.fastest(suitable, m, k, n).map(|(_, name)| name);
             if best.is_some() {
                 return best;
             }
