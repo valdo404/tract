@@ -456,7 +456,7 @@ fn amx_f32_preferred(
     query: &Query,
     suitable: &[Suitable],
 ) -> Option<&'static str> {
-    // A caller that takes no extractor is a convolution, which writes the panels of B itself.
+    // A caller that takes no extractor may write panels itself, and knows of plain ones only.
     if dt != DatumType::F32 || !query.allow_extractor {
         return None;
     }

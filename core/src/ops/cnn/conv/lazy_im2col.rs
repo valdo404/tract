@@ -17,7 +17,10 @@ use tract_linalg::pack::{PackedFormat, PackingWriter};
 /// every tap of every point is inside, as for an unpadded input.
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
 pub struct LazyIm2colParams {
+    /// How the input is gathered: `format`, or the plain one it is made from.
     pub packer: PackedFormat,
+    /// What the kernel reads.
+    pub format: Box<dyn MMMInputFormat>,
     pub n_byte_offsets: Vec<isize>,
     pub k_byte_offsets: Vec<isize>,
     pub taps: usize,
@@ -88,15 +91,15 @@ impl MMMInputFormat for LazyIm2colParams {
     }
 
     fn k_alignment(&self) -> usize {
-        1
+        self.format.k_alignment()
     }
 
     fn k_stride_bytes(&self) -> Option<usize> {
-        self.packer.k_stride_bytes()
+        self.format.k_stride_bytes()
     }
 
     fn mem_size(&self, k: TDim, mn: TDim) -> TDim {
-        k * mn * self.packer.dt.size_of()
+        self.format.mem_size(k, mn)
     }
 
     fn extract_at_mn_f16(
@@ -237,7 +240,7 @@ impl TypedOp for LazyIm2Col {
         let exotic_fact = DynPackedExoticFact {
             k: self.params.k_byte_offsets.len().to_dim(),
             mn: self.params.n_byte_offsets.len().to_dim(),
-            packers: vec![Box::new(self.params.packer.clone()) as Box<dyn MMMInputFormat>],
+            packers: vec![self.params.format.clone()],
         };
         Ok(tvec!(inputs[0].datum_type.fact([1, self.group]).with_exotic_fact(exotic_fact)))
     }
@@ -247,6 +250,9 @@ impl TypedOp for LazyIm2Col {
 
 /// The narrowest panel gathered run by run where it is not one run.
 pub(crate) const MIN_POINTS_BY_RUNS: usize = 24;
+
+/// Values of k gathered at once, at least, for a panel made out of a plain one.
+const PLAIN_BLOCK: usize = 256;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct LazyIm2colInput {
@@ -836,7 +842,15 @@ impl LazyIm2colInput {
 impl MMMInputValue for LazyIm2colInput {
     fn scratch_panel_buffer_layout(&self) -> Option<std::alloc::Layout> {
         let size = self.tensor.datum_type().size_of();
-        Some(self.im2col.packer.single_panel_layout(self.k.len(), size))
+        let Some((_, by_block)) = self.converted() else {
+            return Some(self.im2col.packer.single_panel_layout(self.k.len(), size));
+        };
+        // The panel, then a plain part of it.
+        let step = self.im2col.format.k_alignment();
+        let block = self.k.len().min(PLAIN_BLOCK).next_multiple_of(step);
+        let plain = self.im2col.packer.single_panel_layout(block, size);
+        let bytes = (self.k.len().div_ceil(step) * by_block).next_multiple_of(plain.align());
+        std::alloc::Layout::from_size_align(bytes + plain.size(), plain.align()).ok()
     }
 
     fn panel_bytes(&self, i: usize, buffer: Option<*mut u8>) -> TractResult<*const u8> {
@@ -880,23 +894,61 @@ impl LazyIm2colInput {
         let mn_range = mn_start as isize..mn_end as isize;
         let k_range = self.k.start as isize..self.k.end as isize;
         let packed = buffer.unwrap();
+        if let Some((convert, by_block)) = self.converted() {
+            let step = self.im2col.format.k_alignment();
+            let block = self.k.len().min(PLAIN_BLOCK).next_multiple_of(step);
+            let plain = self.im2col.packer.single_panel_layout(block, size_of::<T>());
+            let steps = self.k.len().div_ceil(step);
+            let at = (steps * by_block).next_multiple_of(plain.align());
+            for first in (0..steps).step_by(block / step) {
+                let start = k_range.start + (first * step) as isize;
+                let k_range = start..k_range.end.min(start + block as isize);
+                unsafe {
+                    let plain_block = packed.add(at);
+                    if k_range.len() < block || mn_range.len() < r {
+                        plain_block.write_bytes(0, plain.size());
+                    }
+                    self.write_plain(plain_block as *mut T, k_range.clone(), mn_range.clone());
+                    for ix in 0..k_range.len().div_ceil(step) {
+                        let from = plain_block.add(ix * step * r * size_of::<T>());
+                        convert(from, packed.add((first + ix) * by_block));
+                    }
+                }
+            }
+            return packed;
+        }
         if self.prefetch_panels > 0 {
             let target = mn_start + self.prefetch_panels * r;
             if target + r <= self.im2col.n_byte_offsets.len() {
                 self.prefetch_panel(target);
             }
         }
-        if mn_range.len() == r {
-            let mut writer = self.im2col.packer.write_single_panel_with_k_outer(packed as *mut T);
+        self.write_plain(packed as *mut T, k_range, mn_range);
+        packed
+    }
+
+    /// How to make a panel out of plain blocks of [`MMMInputFormat::k_alignment`] values of k, and
+    /// the bytes each becomes, unless the kernel reads plain panels.
+    #[allow(clippy::type_complexity)]
+    fn converted(&self) -> Option<(unsafe fn(*const u8, *mut u8), usize)> {
+        let format = &self.im2col.format;
+        Some((format.from_plain()?.convert, format.k_stride_bytes()?))
+    }
+
+    /// Gathers a panel, or some values of k of one, in the plain format.
+    fn write_plain<T: Datum + Copy>(
+        &self,
+        to: *mut T,
+        k_range: Range<isize>,
+        mn_range: Range<isize>,
+    ) {
+        let packer = &self.im2col.packer;
+        if mn_range.len() == packer.r {
+            let mut writer = packer.write_single_panel_with_k_outer(to);
             self.write(&mut writer, k_range, mn_range);
         } else {
-            let mut writer = self.im2col.packer.write_with_k_outer(
-                packed as *mut T,
-                k_range.len(),
-                mn_range.len(),
-            );
+            let mut writer = packer.write_with_k_outer(to, k_range.len(), mn_range.len());
             self.write(&mut writer, k_range, mn_range);
         }
-        packed
     }
 }

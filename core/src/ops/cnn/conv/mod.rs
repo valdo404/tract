@@ -22,6 +22,7 @@ pub use self::conv::Conv;
 pub(crate) use self::depth_wise::{depthwise7_enabled, depthwise9_enabled};
 pub use self::direct_spatial::DirectSpatialConv;
 pub use self::im2col::Im2Col;
+pub(crate) use self::lazy_im2col::LazyIm2colParams;
 pub(crate) use self::q_sum_b::QSumB;
 pub use self::winograd_f16::WinogradF16Conv;
 

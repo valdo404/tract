@@ -10,6 +10,16 @@ use tract_data::dyn_eq::DynEq;
 use tract_data::internal::*;
 
 use crate::WeightType;
+use crate::pack::PackedFormat;
+
+/// Makes panels out of those of a plain format of the same width.
+#[derive(Clone, Debug)]
+pub struct FromPlain {
+    pub plain: PackedFormat,
+    /// Reads [`MMMInputFormat::k_alignment`] values of k of a plain panel, and writes
+    /// [`MMMInputFormat::k_stride_bytes`].
+    pub convert: unsafe fn(*const u8, *mut u8),
+}
 
 pub trait MMMInputFormat:
     Downcast + Debug + DynHash + DynEq + DynClone + Send + Sync + Display
@@ -51,6 +61,10 @@ pub trait MMMInputFormat:
     /// Bytes a panel spends on each [`Self::k_alignment`] values of k, if they follow one another
     /// so that a panel may be read from any of them on.
     fn k_stride_bytes(&self) -> Option<usize> {
+        None
+    }
+    /// How to make panels of this format out of plain ones, for a caller that writes its own.
+    fn from_plain(&self) -> Option<FromPlain> {
         None
     }
     fn extract_at_mn_f16(
