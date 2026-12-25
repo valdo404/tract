@@ -170,6 +170,22 @@ unsafe fn kernel_avx512(mut op: *const FusedKerSpec<i32>) -> isize {
                     });
                     is_zero = false;
                 }
+                FusedKerSpec::Dequantize { scale, floor, offset } => {
+                    let scale = _mm512_set1_ps(*scale);
+                    let offsets = (!offset.is_null()).then(|| load_cols(*offset as *const i32));
+                    let floor = (*floor > f32::NEG_INFINITY).then(|| _mm512_set1_ps(*floor));
+                    each_vector(&mut ab.0, |x, _, half| {
+                        let mut x = _mm512_mul_ps(_mm512_cvtepi32_ps(x), scale);
+                        if let Some(offsets) = offsets {
+                            x = _mm512_add_ps(x, _mm512_castsi512_ps(offsets[half]));
+                        }
+                        if let Some(floor) = floor {
+                            x = _mm512_max_ps(x, floor);
+                        }
+                        _mm512_castps_si512(x)
+                    });
+                    is_zero = false;
+                }
                 op => {
                     is_zero = false;
                     if apply(&mut ab.0, op) != 0 {
@@ -188,6 +204,7 @@ unsafe fn kernel(op: *const FusedKerSpec<i32>) -> isize {
 
 MMMRustKernel! { x86_64; kernel => avx512amx_mmm_i32_32x32<i32>(32, 32)@(64, 64)
     isa(X86_64Avx512f, X86_64AmxInt8)
+    dequantizes(true)
     packing[1] = i8i8 => |k| k.with_packing(PackedAmxA::new(32), PackedI8K4::new(32));
     boost(|| 90)
     store(i8)

@@ -395,6 +395,21 @@ where
                     unimplemented!("Missing AddUnicast type");
                 }
             }
+            FusedKerSpec::Dequantize { scale, floor, offset } => {
+                if TI::datum_type() != i32::datum_type() {
+                    return 1;
+                }
+                for row in ab.iter_mut() {
+                    for (col, x) in row.iter_mut().enumerate() {
+                        let x = x as *mut TI;
+                        let mut y = *(x as *const i32) as f32 * scale;
+                        if !offset.is_null() {
+                            y += *offset.add(col);
+                        }
+                        *(x as *mut f32) = if floor > f32::NEG_INFINITY { y.max(floor) } else { y };
+                    }
+                }
+            }
             FusedKerSpec::ShiftLeft(shift) => {
                 for i in 0..MR {
                     for j in 0..NR {
@@ -593,12 +608,14 @@ MMMRustKernel!(generic; kernel::<f64, 4, 1> => generic_f64_4x1<f64>(4,1)
 // compiler has no SIMD to fold them into, and the tile spills through the stack. x86_64 is
 // the exception: SSE2 is baseline there, so the wide tile stays ahead and keeps precedence.
 MMMRustKernel! { generic; kernel::<i32, 4, 4> => generic_i32_4x4<i32>(4,4)
+    dequantizes(true)
     packing[1] = i8i8 => |k| k.with_packing(i8::packing(4), i8::packing(4));
     boost(|| if cfg!(target_arch = "x86_64") { 0 } else { -1 })
     store(i8)
 }
 
 MMMRustKernel! { generic; kernel::<i32, 4, 2> => generic_i32_4x2<i32>(4,2)
+    dequantizes(true)
     packing[1] = i8i8 => |k| k.with_packing(i8::packing(4), i8::packing(2));
     store(i8)
 }

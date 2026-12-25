@@ -91,6 +91,12 @@ pub enum ProtoFusedSpec {
     AddRowColProducts(usize, usize),
     AddUnicast(OutputStoreSpec, usize, MapOutputAxisToInput),
     Scaler(Scaler),
+    /// `max(x as f32 * scale + offset, floor)`, all of them inputs, the offset along n.
+    Dequantize {
+        scale: Option<usize>,
+        offset: Option<(usize, MapOutputAxisToInput)>,
+        floor: Option<usize>,
+    },
     Store(Vec<OutputStoreSpec>),
 }
 
@@ -112,6 +118,15 @@ impl ProtoFusedSpec {
             AddRowColProducts(_, _) => "add_row_col_product".to_string(),
             AddUnicast(_, _, _) => "add_to_matrix".to_string(),
             Scaler(s) => format!("scale({})", 1f32 * *s),
+            Dequantize { scale, offset, floor } => {
+                let steps = [
+                    Some("dequantize"),
+                    scale.as_ref().map(|_| "scale"),
+                    offset.as_ref().map(|_| "offset"),
+                    floor.as_ref().map(|_| "floor"),
+                ];
+                steps.into_iter().flatten().join("+")
+            }
             Store(_oss) => "store".to_string(),
         }
     }
@@ -183,6 +198,14 @@ impl ProtoFusedSpec {
                 FusedSpec::AddUnicast(store.wrap_read(&view))
             },
             ProtoFusedSpec::Scaler(scaler) => scaler.as_fused_spec(),
+            ProtoFusedSpec::Dequantize { scale, offset, floor } => {
+                let offset = offset.as_ref().map(|(v, map)| {
+                    let mut v = inputs[*v].view();
+                    unsafe { map.translate_view(output_coords, &mut v) };
+                    v
+                });
+                dequantize_spec(inputs, *scale, offset, *floor)
+            }
             ProtoFusedSpec::Store(oss) => unsafe {
                 let mut view = output.view_offsetting_mut_unchecked(output_coords);
                 FusedSpec::Store(oss[mode].wrap(&mut view))
@@ -248,6 +271,10 @@ impl ProtoFusedSpec {
                 FusedSpec::AddUnicast(store.wrap_read(&view))
             },
             ProtoFusedSpec::Scaler(scaler) => scaler.as_fused_spec(),
+            ProtoFusedSpec::Dequantize { scale, offset, floor } => {
+                let offset = offset.as_ref().map(|(v, _)| inputs[*v].view());
+                dequantize_spec(inputs, *scale, offset, *floor)
+            }
             ProtoFusedSpec::Store(oss) => unsafe {
                 FusedSpec::Store(oss[mode].wrap(&mut output.view_mut()))
             },
@@ -299,6 +326,12 @@ impl ProtoFusedSpec {
                 ensure!(inputs[*row].datum_type.is_number());
                 ensure!(inputs[*col].datum_type.is_number());
             }
+            Dequantize { scale, offset, floor } => {
+                let offset = offset.as_ref().map(|(v, _)| *v);
+                for v in [*scale, offset, *floor].into_iter().flatten() {
+                    ensure!(inputs[v].datum_type == f32::datum_type());
+                }
+            }
             _ => (),
         };
         Ok(())
@@ -327,6 +360,9 @@ impl ProtoFusedSpec {
             BinPerRow(_, _, map) | BinPerCol(_, _, map) | AddUnicast(_, _, map) => {
                 out.extend(map.0.iter().map(|(c, _)| *c));
             }
+            Dequantize { offset, .. } => {
+                out.extend(offset.iter().flat_map(|(_, map)| map.0.iter().map(|(c, _)| *c)))
+            }
             BinScalar(..) | Scaler(..) | AddRowColProducts(_, _) | LeakyRelu(_) | Store(..) => {}
         }
     }
@@ -342,6 +378,11 @@ impl ProtoFusedSpec {
             BinPerRow(_, _, map) | BinPerCol(_, _, map) | AddUnicast(_, _, map) => {
                 map.rm_c_axis(axis)
             }
+            Dequantize { offset, .. } => {
+                if let Some((_, map)) = offset {
+                    map.rm_c_axis(axis)
+                }
+            }
             Store(oss, ..) => {
                 for oss in oss {
                     rm_store_c_axis(oss, axis);
@@ -349,6 +390,16 @@ impl ProtoFusedSpec {
             }
         }
     }
+}
+
+fn dequantize_spec<'t>(
+    inputs: &[TValue],
+    scale: Option<usize>,
+    offset: Option<TensorView<'t>>,
+    floor: Option<usize>,
+) -> FusedSpec<'t> {
+    let scalar = |ix: usize| unsafe { inputs[ix].as_slice_unchecked::<f32>()[0] };
+    FusedSpec::Dequantize { scale: scale.map_or(1., scalar), offset, floor: floor.map(scalar) }
 }
 
 fn rm_store_c_axis(oss: &mut OutputStoreSpec, axis: usize) {
@@ -652,6 +703,14 @@ impl TypedOp for OptMatMul {
         let succ = model.node(node.outputs[0].successors[0].node);
         let mut patch = TypedModelPatch::new(format!("fusing {succ}"));
 
+        if self.dequantize().is_some() {
+            // The accumulators are floats from there: no other micro-op applies to them.
+            if let Some(patch) = self.fuse_in_dequantize(model, node, succ)? {
+                return Ok(Some(patch));
+            }
+            rule_if!(node_axis_op(model, succ)?.is_some() || succ.op_is::<IntoShape>());
+        }
+
         if let Some(op) = succ.op_as::<ops::binary::TypedBinOp>() {
             rule_if_some!(mut binop = op.0.as_linalg_binop());
             let flipped = succ.inputs[0].node == node.id;
@@ -699,6 +758,18 @@ impl TypedOp for OptMatMul {
                     &[alpha],
                 );
             }
+        }
+        if succ.op_as::<Cast>().is_some_and(|cast| cast.to == f32::datum_type())
+            && self.c_fact.datum_type == i32::datum_type()
+            && self.mmm.iter().all(|mmm| {
+                mmm.internal_type() == i32::datum_type()
+                    && mmm.can_fuse(&FusedSpec::Dequantize { scale: 1., offset: None, floor: None })
+            })
+            && let Some(ProtoFusedSpec::Store(stores)) = self.micro_ops.last()
+            && stores.iter().all(|s| matches!(s, OutputStoreSpec::View { .. }))
+        {
+            let dequantize = ProtoFusedSpec::Dequantize { scale: None, offset: None, floor: None };
+            return self.fuse_op(model, node, patch, vec![dequantize], &[]);
         }
         if let Some(cast_to) = succ.op_as::<ops::cast::Cast>().map(|cast| cast.to)
             && (((cast_to.unquantized() == i8::datum_type()
@@ -986,6 +1057,11 @@ impl OptMatMul {
                     }
                     AddUnicast(s, v, m) => AddUnicast(*s, remap[*v].unwrap(), m.clone()),
                     Scaler(s) => Scaler(*s),
+                    Dequantize { scale, offset, floor } => Dequantize {
+                        scale: scale.map(|v| remap[v].unwrap()),
+                        offset: offset.as_ref().map(|(v, m)| (remap[*v].unwrap(), m.clone())),
+                        floor: floor.map(|v| remap[v].unwrap()),
+                    },
                     Store(o) => Store(o.clone()),
                 })
             })
@@ -998,6 +1074,81 @@ impl OptMatMul {
         let output = patch.wire_node(&node.name, new_op, &taps)?;
         patch.shunt_outside(model, node.id.into(), output[0])?;
         Ok(Some(patch))
+    }
+
+    fn dequantize(&self) -> Option<&ProtoFusedSpec> {
+        self.micro_ops
+            .iter()
+            .rev()
+            .nth(1)
+            .filter(|o| matches!(o, ProtoFusedSpec::Dequantize { .. }))
+    }
+
+    /// Takes in the scale, the offset along n or the floor that `succ` applies to dequantized
+    /// items, in that order, or a chain of them.
+    fn fuse_in_dequantize(
+        &self,
+        model: &TypedModel,
+        node: &TypedNode,
+        succ: &TypedNode,
+    ) -> TractResult<Option<TypedModelPatch>> {
+        use crate::ops::binary::{OptBinByScalar, OptBinChain, OptBinUnicast, TypedBinOp};
+        rule_if_some!(ProtoFusedSpec::Dequantize { scale, offset, floor } = self.dequantize());
+        let (mut scale, mut offset, mut floor) = (*scale, offset.clone(), *floor);
+        let slot = node.outputs[0].successors[0].slot;
+        let steps: TVec<(BinOp, OutletId)> = if let Some(chain) = succ.op_as::<OptBinChain>() {
+            rule_if!(slot == 0);
+            chain.steps.iter().map(|s| s.linalg_op).zip(succ.inputs[1..].iter().copied()).collect()
+        } else {
+            let binop = if let Some(op) = succ.op_as::<TypedBinOp>() {
+                op.0.as_linalg_binop()
+            } else if let Some(op) = succ.op_as::<OptBinByScalar>() {
+                op.binop.as_linalg_binop()
+            } else if let Some(op) = succ.op_as::<OptBinUnicast>() {
+                op.binop.as_linalg_binop()
+            } else {
+                None
+            };
+            rule_if_some!(binop = binop);
+            tvec!((binop, succ.inputs[1 - slot]))
+        };
+        rule_if!(succ.outputs[0].fact.shape == self.c_fact.shape);
+        let mut others = tvec!();
+        for (binop, other) in steps {
+            let fact = model.outlet_fact(other)?;
+            rule_if!(fact.datum_type == f32::datum_type() && other.node != node.id);
+            let input = node.inputs.len() + others.len();
+            let is_scalar = fact.shape.volume().is_one();
+            match binop {
+                BinOp::Mul if is_scalar => {
+                    rule_if!(scale.is_none() && offset.is_none() && floor.is_none());
+                    scale = Some(input);
+                }
+                BinOp::Add => {
+                    rule_if!(offset.is_none() && floor.is_none());
+                    rule_if_some!(axis = self.c_n_axis);
+                    rule_if!(
+                        fact.shape.rank() == self.c_fact.rank()
+                            && fact.shape[axis] == self.c_fact.shape[axis]
+                            && fact.shape[axis] == fact.shape.volume()
+                    );
+                    offset = Some((input, MapOutputAxisToInput(tvec!((axis, axis)))));
+                }
+                BinOp::Max if is_scalar => {
+                    rule_if!(floor.is_none());
+                    floor = Some(input);
+                }
+                _ => return Ok(None),
+            }
+            others.push(other);
+        }
+        let mut patch = TypedModelPatch::new(format!("fusing {succ} in dequantization"));
+        let others = patch.taps(model, &others)?;
+        let mut new_op = self.clone();
+        let dequantize = new_op.micro_ops.len() - 2;
+        new_op.micro_ops.remove(dequantize);
+        let spec = ProtoFusedSpec::Dequantize { scale, offset, floor };
+        new_op.fuse_op(model, node, patch, vec![spec], &others)
     }
 
     fn fuse_op(
@@ -1082,5 +1233,86 @@ impl OptMatMul {
             );
         }
         Ok(None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ops::einsum::EinSum;
+    use crate::ops::math::{add, max, mul};
+
+    // Large enough for the AMX kernel to be chosen.
+    const K: usize = 256;
+    const N: usize = 96;
+
+    /// A quantized product cast to floats, then through each of `floats` in turn: "mul" by a
+    /// scale, "add" of a bias, "max" with a floor.
+    fn dequantized(floats: &[&str], m: usize, bias_shape: &[usize]) -> TractResult<TypedModel> {
+        let (k, n) = (K, N);
+        let mut model = TypedModel::default();
+        let a = model.add_source("a", i8::fact([m, k]))?;
+        let scale = model.add_source("scale", f32::fact([1, 1]))?;
+        let b = (0..k * n).map(|i| (i * 31 % 255) as i32 - 127).map(|x| x as i8);
+        let b = model.add_const("b", Tensor::from_shape(&[k, n], &b.collect::<Vec<_>>())?)?;
+        let bias = (0..bias_shape.iter().product::<usize>()).map(|i| (i % 200) as f32 * 3. - 250.);
+        let bias = Tensor::from_shape(bias_shape, &bias.collect::<Vec<_>>())?;
+        let bias = model.add_const("bias", bias)?;
+        let floor = model.add_const("floor", tensor2(&[[0f32]]))?;
+        let op = EinSum::new("mk,kn->mn".parse()?, i32::datum_type());
+        let mut wire = model.wire_node("product", op, &[a, b])?[0];
+        wire = model.wire_node("cast", cast(f32::datum_type()), &[wire])?[0];
+        for name in floats {
+            let (op, other) = match *name {
+                "mul" => (mul(), scale),
+                "add" => (add(), bias),
+                _ => (max(), floor),
+            };
+            wire = model.wire_node(*name, op, &[wire, other])?[0];
+        }
+        model.select_output_outlets(&[wire])?;
+        Ok(model)
+    }
+
+    #[test]
+    fn fused_dequantization_changes_no_result() -> TractResult<()> {
+        let mut fused = 0;
+        for (floats, m, bias_shape) in [
+            (&[][..], 64, [1, N]),
+            (&["mul"], 64, [1, N]),
+            (&["mul", "add"], 64, [1, N]),
+            (&["mul", "add", "max"], 64, [1, N]),
+            (&["mul", "add", "max"], 65, [1, N]),
+            // Biases that are not along n.
+            (&["mul", "add", "max"], 96, [96, 1]),
+            (&["mul", "add", "max"], 64, [1, 1]),
+            (&["mul", "add", "max"], 64, [64, N]),
+            // Other orders.
+            (&["add", "mul"], 64, [1, N]),
+            (&["max", "mul"], 64, [1, N]),
+            (&["max", "add"], 64, [1, N]),
+        ] {
+            let a = (0..m * K).map(|i| ((i * 17 % 251) as i32 - 125) as i8).collect::<Vec<_>>();
+            let a = Tensor::from_shape(&[m, K], &a)?.into_tvalue();
+            let inputs = tvec!(a, tensor2(&[[0.0013f32]]).into_tvalue());
+            let model = dequantized(floats, m, &bias_shape)?;
+            let expected = model.clone().into_runnable()?.run(inputs.clone())?;
+            let optimized = model.into_optimized()?;
+            let product = optimized.nodes.iter().find_map(|n| n.op_as::<OptMatMul>()).unwrap();
+            let takes_it = product.mmm.iter().all(|mmm| {
+                mmm.can_fuse(&FusedSpec::Dequantize { scale: 1., offset: None, floor: None })
+            });
+            ensure!(product.dequantize().is_some() == takes_it);
+            fused += takes_it as usize;
+            if takes_it && bias_shape == [1, N] && floats.first().is_none_or(|f| *f == "mul") {
+                ensure!(!optimized.nodes.iter().any(|n| n.op.name().starts_with("OptBin")));
+            }
+            let found = optimized.into_runnable()?.run(inputs)?;
+            found[0].close_enough(&expected[0], Approximation::Exact)?;
+        }
+        if tract_linalg::isa::native().has(tract_linalg::isa::Isa::X86_64AmxInt8) {
+            ensure!(fused == 11);
+        }
+        Ok(())
     }
 }
