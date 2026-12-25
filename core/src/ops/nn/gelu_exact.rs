@@ -2,6 +2,7 @@ use crate::internal::*;
 use crate::ops::binary::TypedBinOp;
 use crate::ops::math::{Add, Mul};
 use tract_linalg::routines::Func;
+use tract_linalg::vectorized;
 
 const CHUNK: usize = 1024;
 
@@ -32,9 +33,12 @@ crate::element_wise!(gelu_exact, GeluExact,
         let mut scratch = vec![0f32; xs.len().min(CHUNK)];
         for chunk in xs.chunks_mut(CHUNK) {
             let scaled = &mut scratch[..chunk.len()];
-            scaled.iter_mut().zip(chunk.iter()).for_each(|(s, x)| *s = *x * c);
+            vectorized(|| scaled.iter_mut().zip(chunk.iter()).for_each(|(s, x)| *s = *x * c));
             erf.run(scaled)?;
-            chunk.iter_mut().zip(scaled.iter()).for_each(|(x, e)| *x = (*x * 0.5) * (*e + 1.0));
+            vectorized(|| {
+                let items = chunk.iter_mut().zip(scaled.iter());
+                items.for_each(|(x, e)| *x = (*x * 0.5) * (*e + 1.0))
+            });
         }
         Ok(())
     };
