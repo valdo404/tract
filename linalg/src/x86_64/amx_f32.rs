@@ -6,6 +6,9 @@
 //! product, and the tiles accumulate in f32. See Henry, Tang and Heinecke, "Leveraging the bfloat16
 //! Artificial Intelligence Datatype For Higher-Precision Computations", 2019.
 //!
+//! Where the caller settles for less, two pieces of 16 bits together and three products do, which
+//! leaves a relative error of 2^-16 or so on each product.
+//!
 //! Tiles take subnormals for zeros, and an infinite item makes NaN where f32 kernels may leave an
 //! infinity, as it is multiplied by the null pieces of the other operand.
 
@@ -24,16 +27,16 @@ use crate::pack::{PackedFormat, pack_by_panel};
 const R: usize = 32;
 /// Values of k in a tile.
 const K_TILE: usize = 32;
-/// Bytes of one of the three pieces of `R` x `K_TILE` items.
+/// Bytes of one of the pieces of `R` x `K_TILE` items.
 const PIECE: usize = 2 * R * K_TILE;
-/// Bytes of the three pieces.
-const BLOCK: usize = 3 * PIECE;
 
-/// Panels of 32, each cut along k in blocks of 32 which hold the three pieces one after the
-/// other. In each, items are contiguous along k, or along mn and by pairs of k if `pairs`.
+/// Panels of 32, each cut along k in blocks of 32 which hold the pieces, three or the first two,
+/// one after the other. In each, items are contiguous along k, or along mn and by pairs of k if
+/// `pairs`.
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
 pub struct PackedBf16Pieces {
     pub pairs: bool,
+    pub pieces: usize,
 }
 
 /// `x` as a sum of three bf16, each in the upper half of 32 bits.
@@ -54,8 +57,12 @@ fn pieces(x: __m512) -> [__m512i; 3] {
 }
 
 impl PackedBf16Pieces {
+    fn block_bytes(&self) -> usize {
+        self.pieces * PIECE
+    }
+
     fn panel_bytes(&self, k: usize) -> usize {
-        k.div_ceil(K_TILE) * BLOCK
+        k.div_ceil(K_TILE) * self.block_bytes()
     }
 
     /// Packs a block of `R` x `K_TILE` items, contiguous along k if not `pairs`, else along mn,
@@ -74,7 +81,7 @@ impl PackedBf16Pieces {
                         let at = from.offset(2 * pair as isize * stride).add(16 * half);
                         let even = pieces(_mm512_loadu_ps(at));
                         let odd = pieces(_mm512_loadu_ps(at.offset(stride)));
-                        for piece in 0..3 {
+                        for piece in 0..self.pieces {
                             let both =
                                 _mm512_or_si512(_mm512_srli_epi32::<16>(even[piece]), odd[piece]);
                             let to = to.add(piece * PIECE + 128 * pair + 64 * half);
@@ -87,7 +94,7 @@ impl PackedBf16Pieces {
                     let at = from.offset(row as isize * stride);
                     let low = pieces(_mm512_loadu_ps(at));
                     let high = pieces(_mm512_loadu_ps(at.add(16)));
-                    for piece in 0..3 {
+                    for piece in 0..self.pieces {
                         let both = _mm512_permutex2var_epi16(low[piece], contiguous, high[piece]);
                         _mm512_storeu_si512(to.add(piece * PIECE + 64 * row) as _, both);
                     }
@@ -110,7 +117,7 @@ impl PackedBf16Pieces {
         pack_by_panel(packed, self.panel_bytes(k), k * mn * size_of::<f32>(), |panel, to| {
             let mut buffer = Aligned([[0f32; 32]; 32]);
             let width = R.min(mn - panel * R);
-            for (block, to) in to.chunks_exact_mut(BLOCK).enumerate() {
+            for (block, to) in to.chunks_exact_mut(self.block_bytes()).enumerate() {
                 let depth = K_TILE.min(k - block * K_TILE);
                 let at = (panel * R) as isize * mn_stride + (block * K_TILE) as isize * k_stride;
                 let from = (source as *const f32).wrapping_offset(at);
@@ -156,11 +163,13 @@ impl PackedBf16Pieces {
     }
 }
 
-unsafe fn convert_pairs(plain: *const u8, to: *mut u8) {
-    unsafe { PackedBf16Pieces { pairs: true }.pack_block(plain as _, R as isize, to) }
+unsafe fn convert_pairs<const PIECES: usize>(plain: *const u8, to: *mut u8) {
+    unsafe {
+        PackedBf16Pieces { pairs: true, pieces: PIECES }.pack_block(plain as _, R as isize, to)
+    }
 }
 
-unsafe fn convert_runs(plain: *const u8, to: *mut u8) {
+unsafe fn convert_runs<const PIECES: usize>(plain: *const u8, to: *mut u8) {
     let mut block = Aligned([[0f32; K_TILE]; R]);
     unsafe {
         let plain = &*(plain as *const [[f32; R]; K_TILE]);
@@ -170,7 +179,7 @@ unsafe fn convert_runs(plain: *const u8, to: *mut u8) {
             }
         }
         let from = block.0.as_ptr() as *const f32;
-        PackedBf16Pieces { pairs: false }.pack_block(from, K_TILE as isize, to)
+        PackedBf16Pieces { pairs: false, pieces: PIECES }.pack_block(from, K_TILE as isize, to)
     }
 }
 
@@ -209,15 +218,20 @@ impl MMMInputFormat for PackedBf16Pieces {
         o.downcast_ref::<PackedBf16Pieces>().filter(|x| *x == self).map(|_| self as _)
     }
     fn mem_size(&self, k: TDim, mn: TDim) -> TDim {
-        mn.divceil(R) * k.divceil(K_TILE) * BLOCK
+        mn.divceil(R) * k.divceil(K_TILE) * self.block_bytes()
     }
     fn k_stride_bytes(&self) -> Option<usize> {
-        Some(BLOCK)
+        Some(self.block_bytes())
     }
     fn from_plain(&self) -> Option<FromPlain> {
         Some(FromPlain {
             plain: PackedFormat::new(f32::datum_type(), R, 64),
-            convert: if self.pairs { convert_pairs } else { convert_runs },
+            convert: match (self.pairs, self.pieces) {
+                (true, 3) => convert_pairs::<3>,
+                (false, 3) => convert_runs::<3>,
+                (true, _) => convert_pairs::<2>,
+                (false, _) => convert_runs::<2>,
+            },
         })
     }
     fn extract_at_mn_f16(&self, _: &EagerPackedInput, _: usize, _: &mut [f16]) -> TractResult<()> {
@@ -234,8 +248,8 @@ impl MMMInputFormat for PackedBf16Pieces {
         for (k, item) in slice.iter_mut().enumerate() {
             let (block, k) = (k / K_TILE, k % K_TILE);
             let at = if self.pairs { k / 2 * 2 * R + 2 * lane + k % 2 } else { lane * K_TILE + k };
-            let at = panel * data.panel_bytes + block * BLOCK + 2 * at;
-            *item = (0..3)
+            let at = panel * data.panel_bytes + block * self.block_bytes() + 2 * at;
+            *item = (0..self.pieces)
                 .rev()
                 .map(|piece| {
                     let bytes = &data.packed[at + piece * PIECE..][..2];
@@ -250,7 +264,7 @@ impl MMMInputFormat for PackedBf16Pieces {
 /// Accumulates the product of a panel of A and one of B to the 32x32 items at `ab`, contiguous
 /// along m, which are taken for zeros and may be uninitialized if `is_zero`. Only the first 16
 /// columns are computed if `half`, and the others zeroed.
-unsafe fn add_mat_mul(
+unsafe fn add_mat_mul<const PIECES: usize>(
     ab: *mut f32,
     is_zero: bool,
     half: bool,
@@ -280,7 +294,56 @@ unsafe fn add_mat_mul(
             );
         }
         for block in 0..k.div_ceil(K_TILE) {
-            let (a, b) = (pa.add(block * BLOCK), pb.add(block * BLOCK));
+            let (a, b) = (pa.add(block * PIECES * PIECE), pb.add(block * PIECES * PIECE));
+            // Of two pieces each: 1 of A and 0 of B, 0 and 0, 0 and 1.
+            if PIECES == 2 && half {
+                asm!(
+                    "tileloadd tmm6, [{a} + {a_stride} + 2048]",
+                    "tileloadd tmm4, [{b} + {b_stride}]",
+                    "tdpbf16ps tmm0, tmm4, tmm6",
+                    "tileloadd tmm7, [{a} + {a_stride} + 2112]",
+                    "tdpbf16ps tmm1, tmm4, tmm7",
+                    "tileloadd tmm6, [{a} + {a_stride}]",
+                    "tdpbf16ps tmm0, tmm4, tmm6",
+                    "tileloadd tmm7, [{a} + {a_stride} + 64]",
+                    "tdpbf16ps tmm1, tmm4, tmm7",
+                    "tileloadd tmm4, [{b} + {b_stride} + 2048]",
+                    "tdpbf16ps tmm0, tmm4, tmm6",
+                    "tdpbf16ps tmm1, tmm4, tmm7",
+                    a = in(reg) a, a_stride = in(reg) 128usize,
+                    b = in(reg) b, b_stride = in(reg) 64usize,
+                    options(nostack, preserves_flags)
+                );
+                continue;
+            }
+            if PIECES == 2 {
+                asm!(
+                    "tileloadd tmm6, [{a} + {a_stride} + 2048]",
+                    "tileloadd tmm4, [{b} + {b_stride}]",
+                    "tdpbf16ps tmm0, tmm4, tmm6",
+                    "tileloadd tmm7, [{a} + {a_stride} + 2112]",
+                    "tdpbf16ps tmm1, tmm4, tmm7",
+                    "tileloadd tmm5, [{b} + {b_stride} + 1024]",
+                    "tdpbf16ps tmm2, tmm5, tmm6",
+                    "tdpbf16ps tmm3, tmm5, tmm7",
+                    "tileloadd tmm6, [{a} + {a_stride}]",
+                    "tdpbf16ps tmm0, tmm4, tmm6",
+                    "tileloadd tmm7, [{a} + {a_stride} + 64]",
+                    "tdpbf16ps tmm1, tmm4, tmm7",
+                    "tdpbf16ps tmm2, tmm5, tmm6",
+                    "tdpbf16ps tmm3, tmm5, tmm7",
+                    "tileloadd tmm4, [{b} + {b_stride} + 2048]",
+                    "tdpbf16ps tmm0, tmm4, tmm6",
+                    "tdpbf16ps tmm1, tmm4, tmm7",
+                    "tileloadd tmm5, [{b} + {b_stride} + 3072]",
+                    "tdpbf16ps tmm2, tmm5, tmm6",
+                    "tdpbf16ps tmm3, tmm5, tmm7",
+                    a = in(reg) a, a_stride = in(reg) 128usize,
+                    b = in(reg) b, b_stride = in(reg) 64usize,
+                    options(nostack, preserves_flags)
+                );
+                continue;
+            }
             if half {
                 asm!(
                     "tileloadd tmm6, [{a} + {a_stride}]",
@@ -476,7 +539,7 @@ unsafe fn apply_avx512(ab: &mut Tile, op: &FusedKerSpec<f32>) -> isize {
     unsafe { apply(ab, &transposed) }
 }
 
-unsafe fn kernel(mut op: *const FusedKerSpec<f32>) -> isize {
+unsafe fn kernel<const PIECES: usize>(mut op: *const FusedKerSpec<f32>) -> isize {
     unsafe {
         let mut ab = MaybeUninit::<Aligned<Tile>>::uninit();
         // As long as this holds, the accumulators have yet to be cleared. See the int8 kernel.
@@ -487,7 +550,8 @@ unsafe fn kernel(mut op: *const FusedKerSpec<f32>) -> isize {
                 FusedKerSpec::Clear => is_zero = true,
                 FusedKerSpec::AddMatMul { k, pa, pb, packing } if packing & 0xff == 0 => {
                     let half = (1..=16).contains(&(packing >> 16 & 0xff));
-                    add_mat_mul(ab.as_mut_ptr() as *mut f32, is_zero, half, *k, *pa, *pb);
+                    let ab = ab.as_mut_ptr() as *mut f32;
+                    add_mat_mul::<PIECES>(ab, is_zero, half, *k, *pa, *pb);
                     is_zero = false;
                 }
                 _ => {
@@ -511,11 +575,24 @@ unsafe fn kernel(mut op: *const FusedKerSpec<f32>) -> isize {
     }
 }
 
-MMMRustKernel! { x86_64; kernel => avx512amx_mmm_f32_32x32<f32>(32, 32)@(64, 64)
+MMMRustKernel! { x86_64; kernel::<3> => avx512amx_mmm_f32_32x32<f32>(32, 32)@(64, 64)
     isa(X86_64Avx512f, X86_64AmxBf16)
     packing[1] = pieces => |k| {
         let mut k =
-            k.with_packing(PackedBf16Pieces { pairs: true }, PackedBf16Pieces { pairs: false });
+            k.with_packing(PackedBf16Pieces { pairs: true, pieces: 3 }, PackedBf16Pieces { pairs: false, pieces: 3 });
+        // Selection takes the first packing that suits.
+        k.packings.swap(0, 1);
+        k
+    };
+    boost(|| crate::isa::NEVER_PREFERRED)
+    live_cols(true)
+}
+
+MMMRustKernel! { x86_64; kernel::<2> => avx512amx_mmm_f32_32x32_2_pieces<f32>(32, 32)@(64, 64)
+    isa(X86_64Avx512f, X86_64AmxBf16)
+    packing[1] = pieces => |k| {
+        let mut k =
+            k.with_packing(PackedBf16Pieces { pairs: true, pieces: 2 }, PackedBf16Pieces { pairs: false, pieces: 2 });
         // Selection takes the first packing that suits.
         k.packings.swap(0, 1);
         k
@@ -545,9 +622,9 @@ mod test {
 
     #[test]
     fn packs_views_as_tensors() -> TractResult<()> {
-        for pairs in [false, true] {
-            view_matches_tensor(&PackedBf16Pieces { pairs }, 64, 48)?;
-            view_matches_tensor(&PackedBf16Pieces { pairs }, 5, 7)?;
+        for (pairs, pieces) in [(false, 2), (false, 3), (true, 2), (true, 3)] {
+            view_matches_tensor(&PackedBf16Pieces { pairs, pieces }, 64, 48)?;
+            view_matches_tensor(&PackedBf16Pieces { pairs, pieces }, 5, 7)?;
         }
         Ok(())
     }
@@ -562,15 +639,16 @@ mod test {
                 let t = items(shape, 1);
                 let plain = t.try_as_plain_ram()?;
                 let items = plain.as_slice::<f32>()?;
-                for pairs in [false, true] {
-                    let format = PackedBf16Pieces { pairs };
+                for (pairs, pieces) in [(false, 2), (false, 3), (true, 2), (true, 3)] {
+                    let error = if pieces == 3 { 0. } else { (2f32).powi(-16) };
+                    let format = PackedBf16Pieces { pairs, pieces };
                     let packed = format.pack_view(&t.view(), k_axis, 1 - k_axis)?;
                     let mut line = vec![0f32; k];
                     for mn_ix in 0..mn {
                         format.extract_at_mn_f32(&packed, mn_ix, &mut line)?;
                         for (k_ix, item) in line.iter().enumerate() {
                             let at = if k_axis == 0 { k_ix * mn + mn_ix } else { mn_ix * k + k_ix };
-                            assert_eq!(*item, items[at]);
+                            assert!((item - items[at]).abs() <= error * items[at].abs());
                         }
                     }
                 }
@@ -582,7 +660,15 @@ mod test {
     /// The error on a sum of products stays below what bounds that of a loop over f32.
     #[test]
     fn as_precise_as_f32() -> TractResult<()> {
-        let mmm = &*avx512amx_mmm_f32_32x32;
+        error_is_below(&*avx512amx_mmm_f32_32x32, f32::EPSILON as f64)
+    }
+
+    #[test]
+    fn two_pieces_are_precise_to_16_bits() -> TractResult<()> {
+        error_is_below(&*avx512amx_mmm_f32_32x32_2_pieces, (2f64).powi(-16))
+    }
+
+    fn error_is_below(mmm: &impl MatMatMulKer<Acc = f32>, relative: f64) -> TractResult<()> {
         if !MatMatMulKer::runnable(mmm) {
             return Ok(());
         }
@@ -606,7 +692,7 @@ mod test {
             let (i, j) = (ix / n, ix % n);
             let terms = || (0..k).map(|l| a[i * k + l] as f64 * b[l * n + j] as f64);
             let error = (terms().sum::<f64>() - *c as f64).abs();
-            let bound = f32::EPSILON as f64 * terms().map(f64::abs).sum::<f64>();
+            let bound = relative * terms().map(f64::abs).sum::<f64>();
             assert!(error < bound, "{i},{j}: {error:e} for {bound:e}");
         }
         Ok(())
@@ -620,8 +706,8 @@ mod test {
         }
         let items = (0..515 * 600usize).map(|i| (i * 7919 % 613) as f32 / 97. - 3.);
         let t = Tensor::from_shape(&[515, 600], &items.collect::<Vec<_>>())?;
-        for (pairs, k_axis) in [(false, 0), (false, 1), (true, 0), (true, 1)] {
-            let format = PackedBf16Pieces { pairs };
+        for (pairs, k_axis, pieces) in [(false, 0, 3), (false, 1, 2), (true, 0, 2), (true, 1, 3)] {
+            let format = PackedBf16Pieces { pairs, pieces };
             let pack = || format.pack_view(&t.view(), k_axis, 1 - k_axis).map(|it| it.packed);
             ensure!(pack()? == multithread_tract_scope(Executor::multithread(4), pack)?);
         }
@@ -637,21 +723,22 @@ mod test {
         let (k, mn) = (3 * K_TILE, 2 * R);
         let items = (0..k * mn).map(|i| ((i * 7919 % 613) as f32 / 97. - 3.) * 1.0001);
         let t = Tensor::from_shape(&[k, mn], &items.collect::<Vec<_>>())?;
-        for pairs in [false, true] {
-            let format = PackedBf16Pieces { pairs };
+        for (pairs, pieces) in [(false, 2), (false, 3), (true, 2), (true, 3)] {
+            let format = PackedBf16Pieces { pairs, pieces };
+            let bytes = format.block_bytes();
             let FromPlain { plain, convert } = format.from_plain().unwrap();
             let expected = format.prepare_one(&t, 0, 1)?;
             let from = plain.prepare_one(&t, 0, 1)?;
             for panel in 0..2 {
-                let mut to = Aligned([0u8; 3 * BLOCK]);
+                let mut to = Aligned([0u8; 9 * PIECE]);
                 let from = from.panel_bytes(panel, None)?;
                 let expected = expected.panel_bytes(panel, None)?;
                 unsafe {
                     for block in 0..3 {
                         let from = from.add(block * K_TILE * plain.k_stride_bytes().unwrap());
-                        convert(from, to.0.as_mut_ptr().add(block * BLOCK));
+                        convert(from, to.0.as_mut_ptr().add(block * bytes));
                     }
-                    ensure!(to.0 == *std::slice::from_raw_parts(expected, 3 * BLOCK));
+                    ensure!(to.0[..3 * bytes] == *std::slice::from_raw_parts(expected, 3 * bytes));
                 }
             }
         }

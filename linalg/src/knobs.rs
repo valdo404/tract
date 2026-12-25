@@ -68,6 +68,13 @@ tract_data::declare_knob!(
 );
 
 tract_data::declare_knob!(
+    global TRACT_AMX_F32_TWO_PIECES,
+    bool,
+    false,
+    "x86_64: opt in to AMX f32 products of two bf16 pieces per operand rather than three (~1/2^16 relative error per multiply). Faster, less precise than f32. Off by default."
+);
+
+tract_data::declare_knob!(
     global TRACT_CPU_ISA,
     Option<String>,
     None,
