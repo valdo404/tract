@@ -914,6 +914,14 @@ fn dequant(
             &op.axes.extract_sub_mapping(&[slot], &[0])?,
             tvec!(*tap),
         )?[0];
+        // Axis changes hide that a parameter is a constant, which the compensation looks at.
+        let shape = patch.outlet_fact(*tap)?.shape.as_concrete().map(|s| s.to_vec());
+        if let (Some(konst), Some(shape)) = (&model.outlet_fact(node.inputs[slot])?.konst, shape)
+            && konst.shape().iter().filter(|dim| **dim != 1).count() <= 1
+        {
+            let konst = konst.clone().into_tensor().into_shape(&shape)?;
+            *tap = patch.add_const(format!("{name}.quant_param{slot}"), konst)?;
+        }
     }
 
     let [mut a, mut b, bias, mut a0, a_scale, mut b0, b_scale, c0, c_scale] = *taps else {

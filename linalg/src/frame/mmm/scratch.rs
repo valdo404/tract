@@ -299,14 +299,15 @@ impl<TI: LADatum> ScratchSpaceImpl<TI> {
                     offset += tile_bytes;
                     FusedKerSpec::Done
                 }
-                FS::Dequantize { scale, offset: None, floor } => FKS::Dequantize {
+                FS::Dequantize { scale, scales: None, offset: None, floor } => FKS::Dequantize {
                     scale: *scale,
                     floor: floor.unwrap_or(f32::NEG_INFINITY),
                     offset: std::ptr::null(),
+                    scales: std::ptr::null(),
                 },
-                FS::Dequantize { offset: Some(_), .. } => {
+                FS::Dequantize { .. } => {
                     self.loc_dependent.push(ld(ix, self.ker_specs.len(), offset));
-                    offset += std::mem::size_of::<f32>() * ker.nr();
+                    offset += 2 * std::mem::size_of::<f32>() * ker.nr();
                     FusedKerSpec::Done
                 }
                 FS::LeakyRelu(t) => FKS::LeakyRelu(*t.try_as_plain_ram()?.to_scalar()?),
@@ -552,11 +553,19 @@ impl<TI: LADatum> ScratchSpaceImpl<TI> {
                         let col_ptr = cols.as_ptr_unchecked::<TI>().add(right * ker.nr());
                         FKS::AddRowColProducts(row_ptr, col_ptr)
                     }
-                    FS::Dequantize { scale, offset: Some(offset), floor } => FKS::Dequantize {
-                        scale: *scale,
-                        floor: floor.unwrap_or(f32::NEG_INFINITY),
-                        offset: offset.as_ptr_unchecked::<f32>().add(right * ker.nr()),
-                    },
+                    FS::Dequantize { scale, scales, offset, floor } => {
+                        let at = |by_col: &Option<TensorView>| {
+                            by_col.as_ref().map_or(std::ptr::null(), |v| {
+                                v.as_ptr_unchecked::<f32>().add(right * ker.nr())
+                            })
+                        };
+                        FKS::Dequantize {
+                            scale: *scale,
+                            floor: floor.unwrap_or(f32::NEG_INFINITY),
+                            offset: at(offset),
+                            scales: at(scales),
+                        }
+                    }
                     FS::AddUnicast(store) => FKS::AddUnicast(store.tile_c(down, right)),
                     FS::Store(c_store) => FKS::Store(c_store.tile_c(down, right)),
                     FS::AddMatMul { a, b, packing } => {
@@ -692,15 +701,21 @@ impl<TI: LADatum> ScratchSpaceImpl<TI> {
                             BinOp::Div | BinOp::DivF => unreachable!(),
                         }
                     }
-                    FS::Dequantize { scale, offset: Some(offset), floor } => {
-                        let from = offset.as_ptr_unchecked::<f32>().add(right * ker.nr());
+                    FS::Dequantize { scale, scales, offset, floor } => {
                         let to = loc as *mut f32;
-                        to.write_bytes(0, ker.nr());
-                        to.copy_from_nonoverlapping(from, n_remnant);
+                        to.write_bytes(0, 2 * ker.nr());
+                        let copy = |by_col: &Option<TensorView>, to: *mut f32| {
+                            by_col.as_ref().map_or(std::ptr::null(), |v| {
+                                let from = v.as_ptr_unchecked::<f32>().add(right * ker.nr());
+                                to.copy_from_nonoverlapping(from, n_remnant);
+                                to as *const f32
+                            })
+                        };
                         FKS::Dequantize {
                             scale: *scale,
                             floor: floor.unwrap_or(f32::NEG_INFINITY),
-                            offset: to,
+                            offset: copy(offset, to),
+                            scales: copy(scales, to.add(ker.nr())),
                         }
                     }
                     FS::AddRowColProducts(rows, cols) => {

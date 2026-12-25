@@ -1,18 +1,31 @@
 {#
 // vim: set syntax=asm :
 
-    Turns the i32 tile ymm0 .. ymm7, one column of eight rows each, to f32: scales it, adds the
-    offset of the column if there is one, and applies the floor. ymm8 .. ymm10 are temporaries.
+    Turns the i32 tile ymm0 .. ymm7, one column of eight rows each, to f32: scales it, by
+    column or as a whole, adds the offset of the column if there is one, and applies the floor.
+    ymm8 .. ymm10 are temporaries.
 
 #}
 {{L}}dequantize:
     vbroadcastss    ymm8,   dword ptr [rdi + 8]
     vbroadcastss    ymm9,   dword ptr [rdi + 12]
-    mov             rax,    [rdi + 16]
+    mov             rax,    [rdi + 24]
     {% for col in range(0, 8) %}
         vcvtdq2ps       ymm{{col}}, ymm{{col}}
+    {% endfor %}
+    test            rax,    rax
+    jnz             {{L}}dequantize_scales
+    {% for col in range(0, 8) %}
         vmulps          ymm{{col}}, ymm{{col}}, ymm8
     {% endfor %}
+    jmp             {{L}}dequantize_offset
+{{L}}dequantize_scales:
+    {% for col in range(0, 8) %}
+        vbroadcastss    ymm10,  dword ptr [rax + {{col * 4}}]
+        vmulps          ymm{{col}}, ymm{{col}}, ymm10
+    {% endfor %}
+{{L}}dequantize_offset:
+    mov             rax,    [rdi + 16]
     test            rax,    rax
     jz              {{L}}dequantize_floor
     {% for col in range(0, 8) %}

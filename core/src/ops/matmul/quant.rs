@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use anyhow::ensure;
 use ops::change_axes::wire_with_rank_broadcast;
 
@@ -9,7 +11,8 @@ use crate::ops::cast::cast;
 ///
 /// Only wires nodes of u8 type and leaves nodes of different type untouched. A constant
 /// input is offset here and wired as a constant, so that codegen can see the weights of a
-/// u8 quantized matmul or conv as constants (and precompute their zero-point sums).
+/// u8 quantized matmul or conv as constants (and precompute their zero-point sums). So is a
+/// constant zero point.
 pub fn wire_ensure_q8_flavour(
     model: &mut TypedModel,
     prefix: &str,
@@ -23,31 +26,38 @@ pub fn wire_ensure_q8_flavour(
     let current = model.outlet_fact(*input)?.datum_type.unquantized();
     ensure!(current.size_of() == 1);
     ensure!(wanted_raw_dt.size_of() == 1);
-    if model.outlet_fact(*zero_point)?.datum_type != i32::datum_type() {
-        *zero_point = model.wire_node(
-            format!("{prefix}.{input_name}_zp.cast"),
-            cast(i32::datum_type()),
-            &[*zero_point],
-        )?[0];
+    let zero_point_fact = model.outlet_fact(*zero_point)?.clone();
+    let constant =
+        zero_point_fact.konst.map(|zp| zp.cast_to::<i32>().map(Cow::into_owned)).transpose()?;
+    if zero_point_fact.datum_type != i32::datum_type() {
+        let name = format!("{prefix}.{input_name}_zp.cast");
+        *zero_point = match &constant {
+            Some(constant) => model.add_const(name, constant.clone())?,
+            None => model.wire_node(name, cast(i32::datum_type()), &[*zero_point])?[0],
+        };
     }
     if current == wanted_raw_dt {
         return Ok(());
     }
-    let zp_rank = model.outlet_fact(*zero_point)?.rank();
-    let i32_128 = model.add_const(
-        format!("{prefix}.{input_name}.128"),
-        tensor0(128i32).broadcast_into_rank(zp_rank)?,
-    )?;
-    let (zp_op, offset, suffix) = if current.unquantized().is_signed() {
-        (ops::math::add(), ops::quant::offset_i8_as_u8(), "u8")
+    let (zp_op, zp_offset, offset, suffix) = if current.unquantized().is_signed() {
+        (ops::math::add(), 128i32, ops::quant::offset_i8_as_u8(), "u8")
     } else {
-        (ops::math::sub(), ops::quant::offset_u8_as_i8(), "i8")
+        (ops::math::sub(), -128, ops::quant::offset_u8_as_i8(), "i8")
     };
-    *zero_point = model.wire_node(
-        format!("{prefix}.offset_{input_name}_zp_as_{suffix}"),
-        zp_op,
-        &[*zero_point, i32_128],
-    )?[0];
+    let name = format!("{prefix}.offset_{input_name}_zp_as_{suffix}");
+    *zero_point = if let Some(mut constant) = constant {
+        for zp in constant.try_as_plain_ram_mut()?.as_slice_mut::<i32>()? {
+            *zp += zp_offset;
+        }
+        model.add_const(name, constant)?
+    } else {
+        let zp_rank = model.outlet_fact(*zero_point)?.rank();
+        let i32_128 = model.add_const(
+            format!("{prefix}.{input_name}.128"),
+            tensor0(128i32).broadcast_into_rank(zp_rank)?,
+        )?;
+        model.wire_node(name, zp_op, &[*zero_point, i32_128])?[0]
+    };
     let name = format!("{prefix}.offset_{input_name}_as_{suffix}");
     *input = if let Some(konst) = model.outlet_fact(*input)?.konst.clone() {
         model.add_const(name, offset.0.eval_out_of_place(&konst, None)?)?
@@ -96,6 +106,29 @@ pub(crate) fn compensate_zero_points(
 
     let a0 =
         model.wire_node(format!("{name}.cast_a0"), ops::cast::cast(i32::datum_type()), &[a0])?[0];
+
+    // Weights quantized by column often come with as many zero points, all null.
+    let b0_is_null = match &model.outlet_fact(b0)?.konst {
+        Some(b0) => {
+            b0.cast_to::<i32>()?.try_as_plain_ram()?.as_slice::<i32>()?.iter().all(|x| *x == 0)
+        }
+        None => false,
+    };
+    if b0_is_null {
+        let a0_sum_b = wire_with_rank_broadcast(
+            format!("{name}.a0_sum_b"),
+            model,
+            ops::math::mul(),
+            &[a0, sum_b],
+        )?[0];
+        let result = wire_with_rank_broadcast(
+            format!("{name}.minus_a0_B"),
+            model,
+            ops::math::sub(),
+            &[result, a0_sum_b],
+        )?[0];
+        return Ok(result);
+    }
 
     let b0 =
         model.wire_node(format!("{name}.cast_b0"), ops::cast::cast(i32::datum_type()), &[b0])?[0];
@@ -234,6 +267,39 @@ mod test {
     fn a_large_constant_u8_b_is_not_summed_at_run_time() -> TractResult<()> {
         let b = Array2::<u8>::from_shape_fn((2048, 2560), |(i, j)| ((i * 31 + j * 7) % 255) as u8);
         check_large_constant_b_is_not_summed_at_run_time(b.into_tensor(), tensor0(131u8))
+    }
+
+    /// Null zero points, however many, need no sum of `a`; others are all taken into account.
+    #[test]
+    fn zero_points_by_column_are_compensated() -> TractResult<()> {
+        use crate::ops::nn::{Reduce, Reducer};
+        let (m, k, n) = (3, 5, 4);
+        let a = Array2::<i32>::from_shape_fn((m, k), |(i, j)| (i * 7 + j * 3) as i32 % 11 - 5);
+        let b = Array2::<i32>::from_shape_fn((k, n), |(i, j)| (i * 5 + j * 9) as i32 % 13 - 6);
+        for zero_points in [[0; 4], [0, 0, 0, 1], [3, -1, 0, 2]] {
+            let mut model = TypedModel::default();
+            let product = model.add_source("product", i32::fact([m, n]))?;
+            let a_source = model.add_source("a", i32::fact([m, k]))?;
+            let b_source = model.add_source("b", i32::fact([k, n]))?;
+            let sum = |axis: usize| Reduce::new(tvec!(axis), Reducer::Sum);
+            let sum_a = model.wire_node("sum_a", sum(1), &[a_source])?[0];
+            let sum_b = model.wire_node("sum_b", sum(0), &[b_source])?[0];
+            let a0 = model.add_const("a0", tensor0(2i32))?;
+            let zps = Tensor::from_shape(&[1, n], &zero_points.map(|zp| zp as i8))?;
+            let b0 = model.add_const("b0", zps)?;
+            let found =
+                compensate_zero_points(&mut model, "q", product, k.to_dim(), a0, b0, sum_a, sum_b)?;
+            model.select_output_outlets(&[found])?;
+            let is_null = zero_points == [0; 4];
+            let reads_sum_a = !model.node(sum_a.node).outputs[0].successors.is_empty();
+            ensure!(reads_sum_a != is_null);
+            let b0 = Array2::from_shape_fn((k, n), |(_, j)| zero_points[j]);
+            let expected = (&a - 2).dot(&(&b - &b0)).into_tensor();
+            let inputs = [a.dot(&b), a.clone(), b.clone()].map(|t| t.into_tvalue());
+            let found = model.into_runnable()?.run(inputs.into_iter().collect())?;
+            found[0].close_enough(&expected, Approximation::Exact)?;
+        }
+        Ok(())
     }
 
     fn check_large_constant_b_is_not_summed_at_run_time(b: Tensor, b0: Tensor) -> TractResult<()> {
