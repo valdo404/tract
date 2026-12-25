@@ -17,7 +17,7 @@ mod launch;
 #[cfg(feature = "multithread-mm")]
 pub(crate) use launch::run_indexed;
 #[cfg(feature = "multithread-mm")]
-use launch::run_parts;
+pub(crate) use launch::run_parts;
 
 #[derive(Debug, Clone, Default)]
 pub enum Executor {
