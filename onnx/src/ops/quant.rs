@@ -1,8 +1,11 @@
 use crate::model::{OnnxOpRegister, ParsingContext};
 use crate::pb::NodeProto;
 use tract_core::ops::cast::cast;
+use tract_core::ops::element_wise::ElementWiseOp;
 use tract_core::tract_linalg::multithread::par_chunks_mut;
-use tract_core::tract_linalg::quantize::{min_max_with_zero, quantize_linear_u8};
+use tract_core::tract_linalg::quantize::{
+    min_max_with_zero, quantize_linear_u8, quantize_linear_u8_as_i8,
+};
 use tract_hir::internal::*;
 use tract_hir::ops::quant::*;
 
@@ -275,9 +278,21 @@ impl Expansion for DynamicQuantizeLinear {
         target: &mut TypedModel,
         inputs: &[OutletId],
     ) -> TractResult<TVec<OutletId>> {
-        let op: Box<dyn TypedOp> = Box::new(DynamicQuantizeLinearU8::new());
+        let op: Box<dyn TypedOp> = Box::new(DynamicQuantizeLinearU8::new(false));
         target.wire_node(format!("{prefix}.dynamic_quantize"), op, &[inputs[0]])
     }
+}
+
+fn dynamic_quantize_linear_u8_as_i8(
+    scale: f32,
+    zero_point: u8,
+    xs: &[f32],
+    ys: &mut [i8],
+) -> TractResult<()> {
+    par_chunks_mut(ys, 1, xs.len(), |first, ys| {
+        quantize_linear_u8_as_i8(scale, zero_point, &xs[first..][..ys.len()], ys);
+        Ok(())
+    })
 }
 
 fn dynamic_quantize_linear_u8(
@@ -329,7 +344,10 @@ fn scale_and_zero_point((min, max): (f32, f32)) -> (f32, u8) {
 }
 
 #[derive(Clone, Debug, new, Hash, PartialEq, Eq)]
-pub struct DynamicQuantizeLinearU8;
+pub struct DynamicQuantizeLinearU8 {
+    /// Makes the first output i8, offset by -128. The zero point stays that of the u8.
+    pub offset_as_i8: bool,
+}
 
 impl Op for DynamicQuantizeLinearU8 {
     fn name(&self) -> StaticName {
@@ -337,7 +355,7 @@ impl Op for DynamicQuantizeLinearU8 {
     }
 
     fn info(&self) -> TractResult<Vec<String>> {
-        Ok(vec![])
+        Ok(self.offset_as_i8.then(|| "output offset as i8".to_string()).into_iter().collect())
     }
 
     fn validation(&self) -> Validation {
@@ -355,13 +373,14 @@ impl EvalOp for DynamicQuantizeLinearU8 {
         let (scale, zero_point) =
             scale_and_zero_point(par_min_max_with_zero(input.try_as_plain_ram()?.as_slice()?)?);
 
-        let mut dst = unsafe { Tensor::uninitialized_dt(u8::datum_type(), input.shape())? };
-        dynamic_quantize_linear_u8(
-            scale,
-            zero_point,
-            input.try_as_plain_ram()?.as_slice::<f32>()?,
-            dst.try_as_plain_ram_mut()?.as_slice_mut::<u8>()?,
-        )?;
+        let xs = input.try_as_plain_ram()?.as_slice::<f32>()?;
+        let mut dst = unsafe { Tensor::uninitialized_dt(self.quantized_type(), input.shape())? };
+        let mut ys = dst.try_as_plain_ram_mut()?;
+        if self.offset_as_i8 {
+            dynamic_quantize_linear_u8_as_i8(scale, zero_point, xs, ys.as_slice_mut()?)?;
+        } else {
+            dynamic_quantize_linear_u8(scale, zero_point, xs, ys.as_slice_mut()?)?;
+        }
 
         let quantized_tensor = dst.into_tvalue();
         let scale_tensor = tensor0(scale).into();
@@ -371,13 +390,49 @@ impl EvalOp for DynamicQuantizeLinearU8 {
     }
 }
 
+impl DynamicQuantizeLinearU8 {
+    fn quantized_type(&self) -> DatumType {
+        if self.offset_as_i8 { i8::datum_type() } else { u8::datum_type() }
+    }
+}
+
 impl TypedOp for DynamicQuantizeLinearU8 {
     fn output_facts(&self, inputs: &[&TypedFact]) -> TractResult<TVec<TypedFact>> {
         let mut quantized_fact = inputs[0].clone();
-        quantized_fact.datum_type = u8::datum_type();
+        quantized_fact.datum_type = self.quantized_type();
         let scale_fact = f32::fact([0; 0]);
         let zero_fact = u8::fact([0; 0]);
         Ok(tvec!(quantized_fact, scale_fact, zero_fact))
+    }
+
+    /// Takes in the offset to i8 that products put on their input, if nothing else reads it as u8.
+    fn codegen(
+        &self,
+        model: &TypedModel,
+        node: &TypedNode,
+    ) -> TractResult<Option<TypedModelPatch>> {
+        let readers = &node.outputs[0].successors;
+        let offsets = |reader: &InletId| {
+            let op = model.node(reader.node).op_as::<ElementWiseOp>();
+            op.is_some_and(|op| op.0.is::<OffsetU8asI8>())
+        };
+        if self.offset_as_i8
+            || readers.is_empty()
+            || !readers.iter().all(offsets)
+            || model.output_outlets()?.contains(&node.id.into())
+        {
+            return Ok(None);
+        }
+        let mut patch = TypedModelPatch::default();
+        let input = patch.tap_model(model, node.inputs[0])?;
+        let wires = patch.wire_node(&node.name, Self { offset_as_i8: true }, &[input])?;
+        for reader in readers {
+            patch.shunt_outside(model, reader.node.into(), wires[0])?;
+        }
+        for slot in 1..3 {
+            patch.shunt_outside(model, OutletId::new(node.id, slot), wires[slot])?;
+        }
+        Ok(Some(patch))
     }
 
     as_op!();
@@ -433,6 +488,36 @@ mod tests {
             .unwrap();
             assert_eq!(quantized.as_slice().unwrap(), *quantized_ok);
         }
+    }
+
+    #[test]
+    fn dynamic_quantize_takes_in_the_offset_to_i8() -> TractResult<()> {
+        for (read_as_u8, output_as_u8) in [(false, false), (true, false), (false, true)] {
+            let mut model = TypedModel::default();
+            let x = model.add_source("x", f32::fact([1000]))?;
+            let quantized = model.wire_node("q", DynamicQuantizeLinearU8::new(false), &[x])?;
+            let first = model.wire_node("first", offset_u8_as_i8(), &[quantized[0]])?[0];
+            let second = model.wire_node("second", offset_u8_as_i8(), &[quantized[0]])?[0];
+            let mut outputs = vec![first, second, quantized[1], quantized[2]];
+            if read_as_u8 {
+                let cast = tract_core::ops::cast::cast(i32::datum_type());
+                outputs.push(model.wire_node("cast", cast, &[quantized[0]])?[0]);
+            }
+            if output_as_u8 {
+                outputs.push(quantized[0]);
+            }
+            model.select_output_outlets(&outputs)?;
+            let x: Vec<f32> = (0..1000).map(|i| (i as f32 * 0.7).sin() + 0.3).collect();
+            let x = tvec!(tensor1(&x).into_tvalue());
+            let expected = model.clone().into_runnable()?.run(x.clone())?;
+            let optimized = model.into_optimized()?;
+            let offsets = optimized.nodes().iter().any(|node| node.op_is::<ElementWiseOp>());
+            ensure!(offsets == (read_as_u8 || output_as_u8));
+            for (got, expected) in optimized.into_runnable()?.run(x)?.iter().zip(&expected) {
+                got.close_enough(expected, false)?;
+            }
+        }
+        Ok(())
     }
 
     #[test]

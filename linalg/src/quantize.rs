@@ -1,4 +1,4 @@
-//! Quantization of f32 to u8, by a scale and a zero point.
+//! Quantization of f32 to 8 bits, by a scale and a zero point.
 
 use crate::vectorized;
 
@@ -39,17 +39,28 @@ fn fold_min_max<const LANES: usize>(xs: &[f32]) -> (f32, f32) {
 
 /// `ys = saturate(round_ties_even(xs / scale) + zero_point)`. NaN quantizes to the zero point.
 pub fn quantize_linear_u8(scale: f32, zero_point: u8, xs: &[f32], ys: &mut [u8]) {
+    quantize::<0>(scale, zero_point, xs, ys)
+}
+
+/// [`quantize_linear_u8`] offset by -128: the same quantization, by `zero_point - 128`, in i8.
+pub fn quantize_linear_u8_as_i8(scale: f32, zero_point: u8, xs: &[f32], ys: &mut [i8]) {
+    let ys = unsafe { std::slice::from_raw_parts_mut(ys.as_mut_ptr() as *mut u8, ys.len()) };
+    quantize::<0x80>(scale, zero_point, xs, ys)
+}
+
+/// Quantizes to u8, with the bits of `FLIP` flipped: that of the sign offsets by -128 as an i8.
+fn quantize<const FLIP: u8>(scale: f32, zero_point: u8, xs: &[f32], ys: &mut [u8]) {
     assert_eq!(xs.len(), ys.len());
     #[cfg(target_arch = "x86_64")]
     if std::arch::is_x86_feature_detected!("avx512bw") && scale.recip().is_normal() {
-        return unsafe { avx512::quantize_linear_u8(scale, zero_point, xs, ys) };
+        return unsafe { avx512::quantize::<FLIP>(scale, zero_point, xs, ys) };
     }
-    vectorized(|| portable(scale, zero_point, xs, ys))
+    vectorized(|| portable::<FLIP>(scale, zero_point, xs, ys))
 }
 
 #[inline(always)]
-fn portable(scale: f32, zero_point: u8, xs: &[f32], ys: &mut [u8]) {
-    xs.iter().zip(ys).for_each(|(x, y)| *y = quantize_one(*x, scale, zero_point));
+fn portable<const FLIP: u8>(scale: f32, zero_point: u8, xs: &[f32], ys: &mut [u8]) {
+    xs.iter().zip(ys).for_each(|(x, y)| *y = quantize_one(*x, scale, zero_point) ^ FLIP);
 }
 
 /// Adding 1.5 * 2^23 leaves the nearest integer, ties to even, in the low bits of the float: this
@@ -75,7 +86,7 @@ mod avx512 {
     /// round to another integer than the quotient only if it is next to a tie: a block with such
     /// an item is divided, and so is one with an item that is not finite.
     #[target_feature(enable = "avx512f,avx512bw")]
-    pub fn quantize_linear_u8(scale: f32, zero_point: u8, xs: &[f32], ys: &mut [u8]) {
+    pub fn quantize<const FLIP: u8>(scale: f32, zero_point: u8, xs: &[f32], ys: &mut [u8]) {
         // Up to 512, twice what a u8 can need, both roundings of the product and that of the
         // quotient add up to less than 2^-13. Past it the output saturates, whatever the rounding.
         let near_tie = _mm512_set1_ps(0.5 - 1. / 4096.);
@@ -83,6 +94,7 @@ mod avx512 {
         let zero_points = _mm512_set1_epi16(zero_point as i16);
         // The packing instructions work within lanes of 128 bits.
         let in_order = _mm512_setr_epi32(0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15);
+        let flip = _mm512_set1_epi8(FLIP as i8);
         let (x_blocks, x_rest) = xs.as_chunks::<64>();
         let (y_blocks, y_rest) = ys.as_chunks_mut::<64>();
         for (x, y) in x_blocks.iter().zip(y_blocks) {
@@ -95,15 +107,16 @@ mod avx512 {
                 sure &= _mm512_cmp_ps_mask::<_CMP_LT_OQ>(distance, near_tie);
             }
             if sure != u16::MAX {
-                super::portable(scale, zero_point, x, y);
+                super::portable::<FLIP>(scale, zero_point, x, y);
                 continue;
             }
             let low = _mm512_adds_epi16(_mm512_packs_epi32(rounded[0], rounded[1]), zero_points);
             let high = _mm512_adds_epi16(_mm512_packs_epi32(rounded[2], rounded[3]), zero_points);
             let bytes = _mm512_permutexvar_epi32(in_order, _mm512_packus_epi16(low, high));
+            let bytes = _mm512_xor_si512(bytes, flip);
             unsafe { _mm512_storeu_si512(y.as_mut_ptr() as _, bytes) };
         }
-        super::portable(scale, zero_point, x_rest, y_rest);
+        super::portable::<FLIP>(scale, zero_point, x_rest, y_rest);
     }
 }
 
@@ -133,6 +146,9 @@ mod tests {
                 for xs in [xs, ordinary.collect()] {
                     let mut ys = vec![7; xs.len()];
                     quantize_linear_u8(scale, zero_point, &xs, &mut ys);
+                    let mut signed = vec![7; xs.len()];
+                    quantize_linear_u8_as_i8(scale, zero_point, &xs, &mut signed);
+                    assert!(ys.iter().zip(signed).all(|(y, s)| *y as i32 - 128 == s as i32));
                     // Each of the hardest among ordinary ones too, in every vector of a block, for
                     // no other value to send the block to the division.
                     for (x, y) in xs.iter().zip(&ys).take(40) {
@@ -142,6 +158,9 @@ mod tests {
                             let mut quantized = [0; 64];
                             quantize_linear_u8(scale, zero_point, &block, &mut quantized);
                             assert_eq!(quantized[at], *y, "{x:e} / {scale:e} + {zero_point}");
+                            let mut signed = [0; 64];
+                            quantize_linear_u8_as_i8(scale, zero_point, &block, &mut signed);
+                            assert_eq!(signed.map(|s| (s as i32 + 128) as u8), quantized);
                         }
                     }
                     for (x, y) in xs.iter().zip(ys) {
