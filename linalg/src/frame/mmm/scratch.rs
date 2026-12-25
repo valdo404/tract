@@ -233,6 +233,11 @@ impl<TI: LADatum> ScratchSpaceImpl<TI> {
                     store.datum_type
                 );
             }
+            ensure!(
+                !matches!(spec, FS::Dequantize { .. }) || ker.can_fuse(spec),
+                "{} kernel can not dequantize",
+                ker.name()
+            );
             let ker_spec = match spec {
                 FS::BinScalar(t, op) => match op {
                     BinOp::Min => FKS::ScalarMin(*t.try_as_plain_ram()?.to_scalar()?),
@@ -292,6 +297,16 @@ impl<TI: LADatum> ScratchSpaceImpl<TI> {
                     ld.store = Some(*store);
                     self.loc_dependent.push(ld);
                     offset += tile_bytes;
+                    FusedKerSpec::Done
+                }
+                FS::Dequantize { scale, offset: None, floor } => FKS::Dequantize {
+                    scale: *scale,
+                    floor: floor.unwrap_or(f32::NEG_INFINITY),
+                    offset: std::ptr::null(),
+                },
+                FS::Dequantize { offset: Some(_), .. } => {
+                    self.loc_dependent.push(ld(ix, self.ker_specs.len(), offset));
+                    offset += std::mem::size_of::<f32>() * ker.nr();
                     FusedKerSpec::Done
                 }
                 FS::LeakyRelu(t) => FKS::LeakyRelu(*t.try_as_plain_ram()?.to_scalar()?),
@@ -537,6 +552,11 @@ impl<TI: LADatum> ScratchSpaceImpl<TI> {
                         let col_ptr = cols.as_ptr_unchecked::<TI>().add(right * ker.nr());
                         FKS::AddRowColProducts(row_ptr, col_ptr)
                     }
+                    FS::Dequantize { scale, offset: Some(offset), floor } => FKS::Dequantize {
+                        scale: *scale,
+                        floor: floor.unwrap_or(f32::NEG_INFINITY),
+                        offset: offset.as_ptr_unchecked::<f32>().add(right * ker.nr()),
+                    },
                     FS::AddUnicast(store) => FKS::AddUnicast(store.tile_c(down, right)),
                     FS::Store(c_store) => FKS::Store(c_store.tile_c(down, right)),
                     FS::AddMatMul { a, b, packing } => {
@@ -666,6 +686,17 @@ impl<TI: LADatum> ScratchSpaceImpl<TI> {
                             BinOp::Sub => FKS::PerColSub(ptr),
                             BinOp::SubF => FKS::PerColSubF(ptr),
                             BinOp::Div | BinOp::DivF => unreachable!(),
+                        }
+                    }
+                    FS::Dequantize { scale, offset: Some(offset), floor } => {
+                        let from = offset.as_ptr_unchecked::<f32>().add(right * ker.nr());
+                        let to = loc as *mut f32;
+                        to.write_bytes(0, ker.nr());
+                        to.copy_from_nonoverlapping(from, n_remnant);
+                        FKS::Dequantize {
+                            scale: *scale,
+                            floor: floor.unwrap_or(f32::NEG_INFINITY),
+                            offset: to,
                         }
                     }
                     FS::AddRowColProducts(rows, cols) => {

@@ -74,6 +74,7 @@ macro_rules! MMMRustKernel {
             $(@($align_a:expr, $align_b:expr))?
             $(isa($($isa:ident),+))?
             $(can_fuse($can_fuse:expr))?
+            $(dequantizes($dequantizes:expr))?
             $(packing[$pnum:literal] = $pid:ident => $packing:expr;)*
             $(emulated($emulated:expr))?
             $(boost($boost:expr))?
@@ -96,6 +97,7 @@ macro_rules! MMMRustKernel {
                 $(@($align_a, $align_b))?
                 $(isa($($isa),+))?
                 $(can_fuse($can_fuse))?
+                $(dequantizes($dequantizes))?
                 $(packing[$pnum] = $pid => $packing;)*
                 $(emulated($emulated))?
                 $(boost($boost))?
@@ -115,6 +117,7 @@ macro_rules! MMMKernel {
             $(@($align_a:expr, $align_b:expr))?
             $(isa($($isa:ident),+))?
             $(can_fuse($can_fuse:expr))?
+            $(dequantizes($dequantizes:expr))?
             $(packing[$pnum:literal] = $pid:ident => $packing:expr;)*
             $(emulated($emulated:expr))?
             $(boost($boost:expr))?
@@ -151,6 +154,7 @@ macro_rules! MMMKernel {
                         k.stores.push(<$store>::datum_type());
                     )*)?
                     $(k.can_fuse = $can_fuse;)?
+                    $(k.dequantizes = $dequantizes;)?
                     $(k.emulated = $emulated;)?
                     $(k = k.with_boost($boost);)?
                     $(k.row_major_store = $rms;)?

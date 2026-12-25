@@ -97,6 +97,8 @@ pub struct DynKernel<const MR: usize, const NR: usize, Acc: LADatum> {
     pub isa: crate::isa::IsaReq,
     pub boost: fn() -> isize,
     pub can_fuse: fn(&FusedSpec) -> bool,
+    /// Whether the kernel implements [`FusedSpec::Dequantize`], which `can_fuse` is not asked.
+    pub dequantizes: bool,
     pub row_major_store: bool,
 }
 
@@ -118,6 +120,7 @@ impl<const MR: usize, const NR: usize, Acc: LADatum> DynKernel<MR, NR, Acc> {
             isa: crate::isa::IsaReq::ANY,
             boost: || 0,
             can_fuse: |_| true,
+            dequantizes: false,
             row_major_store: false,
         };
         kernel.with_packing(packing_a, packing_b)
@@ -207,7 +210,10 @@ impl<const MR: usize, const NR: usize, Acc: LADatum> MatMatMulKer for DynKernel<
     }
 
     fn can_fuse(&self, spec: &FusedSpec) -> bool {
-        (self.can_fuse)(spec)
+        match spec {
+            FusedSpec::Dequantize { .. } => self.dequantizes,
+            _ => (self.can_fuse)(spec),
+        }
     }
 
     fn kernel(&self, op: &[FusedKerSpec<Self::Acc>]) -> isize {

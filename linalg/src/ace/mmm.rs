@@ -323,6 +323,7 @@ unsafe fn ace_kernel_i32_16x16(mut pnl: *const FusedKerSpec<i32>) -> isize {
                 FusedKerSpec::ScalarMax(m) => apply(&mut ab, |x| if x > m { x } else { m }),
                 FusedKerSpec::ScalarSub(m) => apply(&mut ab, |x| m - x),
                 FusedKerSpec::ScalarSubF(m) => apply(&mut ab, |x| x - m),
+                FusedKerSpec::Dequantize { .. } => return 1,
                 FusedKerSpec::LeakyRelu(m) => apply(&mut ab, |x| if x > 0 { x } else { x * m }),
                 FusedKerSpec::PerRowMin(m) => per_row(&mut ab, m, |a, b| if a < b { a } else { b }),
                 FusedKerSpec::PerRowMax(m) => per_row(&mut ab, m, |a, b| if a > b { a } else { b }),
