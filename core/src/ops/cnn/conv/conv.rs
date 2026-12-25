@@ -1001,6 +1001,21 @@ impl Conv {
         Ok(Some(super::WinogradF16Conv { plan: Arc::new(plan), geo, co }))
     }
 
+    #[cfg(target_arch = "x86_64")]
+    fn winograd_f32(
+        &self,
+        model: &TypedModel,
+        node: &TypedNode,
+    ) -> TractResult<Option<TypedModelPatch>> {
+        rule_if_some!(op = super::winograd_f32::WinogradF32Conv::of(self, model, node)?);
+        TypedModelPatch::replace_single_op(model, node, &node.inputs[..1], op).map(Some)
+    }
+
+    #[cfg(not(target_arch = "x86_64"))]
+    fn winograd_f32(&self, _: &TypedModel, _: &TypedNode) -> TractResult<Option<TypedModelPatch>> {
+        Ok(None)
+    }
+
     /// Eligibility for the direct register-blocked conv (see `blocked.rs`):
     /// f32 NCHW, kernel width 1 (extent on H only), unit stride/dilation on the
     /// contiguous W axis, grouped with a *small* number of out-channels per group
@@ -1639,6 +1654,8 @@ impl TypedOp for Conv {
                 let wire = patch.wire_node(&node.name, op, &[input])?[0];
                 patch.shunt_outside(model, OutletId::new(node.id, 0), wire)?;
                 patch.obliterate(node.id)?;
+                Ok(Some(patch))
+            } else if let Some(patch) = self.winograd_f32(model, node)? {
                 Ok(Some(patch))
             } else if let Some(op) = self.try_blocked_conv(input_fact) {
                 // Direct register-blocked conv for the small-ocg NCHW kw=1 class;
@@ -2345,7 +2362,8 @@ mod test {
         if half {
             crate::transform::get_transform("f32_to_f16")?.unwrap().transform(&mut model)?;
         }
-        let model = model.into_optimized()?;
+        let scope = tract_data::knobs::KnobScope::new([("TRACT_DISABLE_WINOGRAD_F32", "true")])?;
+        let model = scope.enter(|| model.into_optimized())?;
         let input = if half { input.cast_to::<f16>()?.into_owned() } else { input.clone() };
         let out = model.clone().into_runnable()?.run(tvec!(input.into_tvalue()))?;
         Ok((model, out[0].cast_to::<f32>()?.into_owned()))

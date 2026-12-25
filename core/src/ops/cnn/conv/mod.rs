@@ -12,6 +12,8 @@ mod ocr_depthwise9;
 mod ocr_winograd_avx2;
 mod q_sum_b;
 mod winograd_f16;
+#[cfg(target_arch = "x86_64")]
+mod winograd_f32;
 
 use crate::internal::*;
 use crate::ops::cnn::Deconv;

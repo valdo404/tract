@@ -1,6 +1,8 @@
 pub mod mmm;
 #[cfg(target_arch = "x86_64")]
 pub mod ocr_winograd_avx2;
+#[cfg(target_arch = "x86_64")]
+pub mod winograd_f32;
 
 mod amd_avx512_linear;
 mod amd_fma_linear;
