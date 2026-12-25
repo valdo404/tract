@@ -180,6 +180,18 @@ macro_rules! mmm_packed_packed_tests {
                     ti(1, 3, [122, 82], [0, 0, 37, 0, 0, 57])
                 }
 
+                /// Every count of columns that the last tile may have.
+                #[test]
+                fn all_widths() -> TractResult<()> {
+                    let (m, k) = ($ker.mr() + 1, 13);
+                    for n in 1..=$ker.nr() + 1 {
+                        let a = (0..k * m).map(|i| (i % 5) as f32 - 2.).collect_vec();
+                        let b = (0..k * n).map(|i| (i % 7) as f32 - 3.).collect_vec();
+                        t(m, n, a, b)?;
+                    }
+                    Ok(())
+                }
+
                 #[test]
                 fn two_products() -> TractResult<()> {
                     let (m, n) = ($ker.mr() + 1, $ker.nr() + 1);

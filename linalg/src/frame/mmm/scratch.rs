@@ -615,11 +615,15 @@ impl<TI: LADatum> ScratchSpaceImpl<TI> {
             let direct = self.border_direct
                 && down >= self.valid_down_tiles
                 && right < self.valid_right_tiles;
+            let mut live = if direct { m_remnant << 8 } else { 0 };
+            if ker.live_cols() && n_remnant < ker.nr() {
+                live |= n_remnant << 16;
+            }
             for LocDependent { spec, ker_spec: uspec, loc, buffer_a, buffer_b, eager, store: _ } in
                 &self.loc_dependent
             {
                 if let Some(e) = eager {
-                    let packing = if direct { e.packing | (m_remnant << 8) } else { e.packing };
+                    let packing = e.packing | live;
                     *tls.ker_specs::<TI>().get_unchecked_mut(*uspec) = FKS::AddMatMul {
                         k: e.k,
                         pa: (e.a_base as *const u8).add(down * e.a_panel_bytes),
@@ -812,7 +816,7 @@ impl<TI: LADatum> ScratchSpaceImpl<TI> {
                             )?;
                             scratch.panel_b_id = right;
                         }
-                        let packing = if direct { *packing | (m_remnant << 8) } else { *packing };
+                        let packing = *packing | live;
                         FKS::AddMatMul { k: b.k(), pa: scratch.ptr_a, pb: scratch.ptr_b, packing }
                     }
                     _ => std::hint::unreachable_unchecked(),

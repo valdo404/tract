@@ -80,6 +80,7 @@ macro_rules! MMMRustKernel {
             $(boost($boost:expr))?
             $(store($($store:ty),*))?
             $(row_major_store($rms:expr))?
+            $(live_cols($live_cols:expr))?
      ) => {
         paste! {
             mod [<sys_ $id>] {
@@ -103,6 +104,7 @@ macro_rules! MMMRustKernel {
                 $(boost($boost))?
                 $(store($($store),*))?
                 $(row_major_store($rms))?
+                $(live_cols($live_cols))?
             );
         }
     }
@@ -123,6 +125,7 @@ macro_rules! MMMKernel {
             $(boost($boost:expr))?
             $(store($($store:ty),*))?
             $(row_major_store($rms:expr))?
+            $(live_cols($live_cols:expr))?
      ) => {
         paste! {
             lazy_static::lazy_static! {
@@ -158,6 +161,7 @@ macro_rules! MMMKernel {
                     $(k.emulated = $emulated;)?
                     $(k = k.with_boost($boost);)?
                     $(k.row_major_store = $rms;)?
+                    $(k.live_cols = $live_cols;)?
                     k
                 };
             }
