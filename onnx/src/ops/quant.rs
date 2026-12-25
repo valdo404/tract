@@ -2,7 +2,7 @@ use crate::model::{OnnxOpRegister, ParsingContext};
 use crate::pb::NodeProto;
 use tract_core::ops::cast::cast;
 use tract_core::tract_linalg::multithread::par_chunks_mut;
-use tract_core::tract_linalg::vectorized;
+use tract_core::tract_linalg::quantize::{min_max_with_zero, quantize_linear_u8};
 use tract_hir::internal::*;
 use tract_hir::ops::quant::*;
 
@@ -280,21 +280,6 @@ impl Expansion for DynamicQuantizeLinear {
     }
 }
 
-/// Adding 1.5 * 2^23 leaves the nearest integer, ties to even, in the low bits of the float: this
-/// stands in for `round_ties_even` and a saturating cast, neither of which vectorizes on every
-/// target. It holds below 2^22, so the quotient is first clamped to one u8 range on each side,
-/// where the output saturates anyway. NaN quantizes to the zero point.
-#[inline(always)]
-fn dynamic_quantize_linear_f32_u8(x: f32, scale: f32, zero_point: u8) -> u8 {
-    const ROUND: f32 = 12_582_912.0;
-    let v = x / scale;
-    let v = if v.is_nan() { 0.0 } else { v };
-    let v = if v > -256.0 { v } else { -256.0 };
-    let v = if v < 256.0 { v } else { 256.0 };
-    let rounded = (v + ROUND).to_bits() as i32 - ROUND.to_bits() as i32;
-    (rounded + zero_point as i32).clamp(u8::MIN as i32, u8::MAX as i32) as u8
-}
-
 fn dynamic_quantize_linear_u8(
     scale: f32,
     zero_point: u8,
@@ -302,12 +287,7 @@ fn dynamic_quantize_linear_u8(
     ys: &mut [u8],
 ) -> TractResult<()> {
     par_chunks_mut(ys, 1, xs.len(), |first, ys| {
-        vectorized(|| {
-            xs[first..]
-                .iter()
-                .zip(ys.iter_mut())
-                .for_each(|(x, y)| *y = dynamic_quantize_linear_f32_u8(*x, scale, zero_point))
-        });
+        quantize_linear_u8(scale, zero_point, &xs[first..][..ys.len()], ys);
         Ok(())
     })
 }
@@ -321,40 +301,13 @@ fn par_min_max_with_zero(xs: &[f32]) -> TractResult<(f32, f32)> {
         for (ix, found) in found.iter_mut().enumerate() {
             let start = (first + ix) * PIECE;
             let piece = &xs[start..(start + PIECE).min(xs.len())];
-            *found = vectorized(|| min_max_with_zero(piece));
+            *found = min_max_with_zero(piece);
         }
         Ok(())
     })?;
     Ok(found.iter().fold((0f32, 0f32), |(min, max), (lo, hi)| {
         (if *lo < min { *lo } else { min }, if *hi > max { *hi } else { max })
     }))
-}
-
-/// The min and max of `xs` together with 0, which the quantized range must include.
-///
-/// Folded in sixteen independent lanes so the loop carries no element-to-element dependency.
-/// Each lane keeps the compare-and-select `if v < acc { v } else { acc }`: a NaN never replaces
-/// a lane and -0.0 never replaces the +0.0 seed, so the result matches a single scalar fold.
-#[inline(always)]
-fn min_max_with_zero(xs: &[f32]) -> (f32, f32) {
-    const LANES: usize = 16;
-    let mut lo = [0f32; LANES];
-    let mut hi = [0f32; LANES];
-    let mut chunks = xs.chunks_exact(LANES);
-    for c in &mut chunks {
-        for ((l, h), &v) in lo.iter_mut().zip(hi.iter_mut()).zip(c) {
-            *l = if v < *l { v } else { *l };
-            *h = if v > *h { v } else { *h };
-        }
-    }
-    let (mut min, mut max) = (0f32, 0f32);
-    for &v in lo.iter().chain(chunks.remainder()) {
-        min = if v < min { v } else { min };
-    }
-    for &v in hi.iter().chain(chunks.remainder()) {
-        max = if v > max { v } else { max };
-    }
-    (min, max)
 }
 
 fn scale_and_zero_point((min, max): (f32, f32)) -> (f32, u8) {
@@ -403,8 +356,6 @@ impl EvalOp for DynamicQuantizeLinearU8 {
             scale_and_zero_point(par_min_max_with_zero(input.try_as_plain_ram()?.as_slice()?)?);
 
         let mut dst = unsafe { Tensor::uninitialized_dt(u8::datum_type(), input.shape())? };
-        // We cannot use quantize_linear_u8 here because it does `x * scale.recip()`
-        // instead of `x / scale`. This change some number enough to be rounded to another integer.
         dynamic_quantize_linear_u8(
             scale,
             zero_point,
@@ -456,22 +407,6 @@ mod tests {
     }
 
     #[test]
-    fn dynamic_quantize_linear_f32_u8_rounds_ties_to_even() {
-        let specials = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -0.0, 1e30, -1e30];
-        let quarters = (-2400..2400).map(|i| i as f32 * 0.25);
-        for x in quarters.chain(specials) {
-            for scale in [0.31, 1.0, 0.007] {
-                for zero_point in [0u8, 1, 127, 128, 255] {
-                    let expected = ((x / scale).round_ties_even() as i32 as i64 + zero_point as i64)
-                        .clamp(0, 255) as u8;
-                    let found = dynamic_quantize_linear_f32_u8(x, scale, zero_point);
-                    assert_eq!(found, expected, "x {x} scale {scale} zero point {zero_point}");
-                }
-            }
-        }
-    }
-
-    #[test]
     fn test_dynamic_quantize_linear_u8() {
         let data: [(&[f32], &[u8]); 3] = [
             (&[0., 2., -3., -2.5, 1.34, 0.5], &[153, 255, 0, 26, 221, 179]),
@@ -497,51 +432,6 @@ mod tests {
             )
             .unwrap();
             assert_eq!(quantized.as_slice().unwrap(), *quantized_ok);
-        }
-    }
-
-    /// The lane fold against the scalar fold it replaced, across lengths that leave every
-    /// remainder size, with NaN, signed zeros and infinities mixed in.
-    #[test]
-    fn min_max_with_zero_matches_scalar_fold() {
-        fn scalar(xs: &[f32]) -> (f32, f32) {
-            xs.iter().fold((0., 0.), |(a_min, a_max), &v| {
-                if v < a_min {
-                    (v, a_max)
-                } else if v > a_max {
-                    (a_min, v)
-                } else {
-                    (a_min, a_max)
-                }
-            })
-        }
-        let specials = [f32::NAN, -0.0, 0.0, f32::INFINITY, f32::NEG_INFINITY, -1e-30, 1e30];
-        let mut seed = 0x2545_f491_u32;
-        let mut next = || {
-            seed ^= seed << 13;
-            seed ^= seed >> 17;
-            seed ^= seed << 5;
-            seed
-        };
-        for len in 0..80 {
-            for _ in 0..50 {
-                let xs: Vec<f32> = (0..len)
-                    .map(|_| {
-                        let r = next();
-                        if r % 7 == 0 {
-                            specials[(r >> 8) as usize % specials.len()]
-                        } else {
-                            (r as i32 as f32) / 1e7
-                        }
-                    })
-                    .collect();
-                let (a, b) = (min_max_with_zero(&xs), scalar(&xs));
-                assert_eq!(
-                    (a.0.to_bits(), a.1.to_bits()),
-                    (b.0.to_bits(), b.1.to_bits()),
-                    "{xs:?}"
-                );
-            }
         }
     }
 

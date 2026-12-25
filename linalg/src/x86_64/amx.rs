@@ -189,7 +189,6 @@ impl PackedAmxA {
         let st = t.strides();
         let (ks, ms) = (st[k_axis], st[mn_axis]);
         let mut blob = unsafe { Blob::new_for_size_and_align(panels * pl, self.align) };
-        blob.as_bytes_mut().fill(0);
         unsafe {
             let src = t.as_ptr_unchecked::<i8>();
             let dst = blob.as_mut_ptr() as *mut i8;
@@ -197,8 +196,10 @@ impl PackedAmxA {
                 let pw = self.r.min(mn - p * self.r);
                 let panel = dst.add(p * pl);
                 let mn0 = (p * self.r) as isize;
+                std::ptr::write_bytes(panel.add(pw * kp), 0, (self.r - pw) * kp);
                 for lm in 0..pw {
                     let drow = panel.add(lm * kp);
+                    std::ptr::write_bytes(drow.add(k), 0, kp - k);
                     let srow_base = src.offset((mn0 + lm as isize) * ms);
                     if ks == 1 {
                         std::ptr::copy_nonoverlapping(srow_base, drow, k);
