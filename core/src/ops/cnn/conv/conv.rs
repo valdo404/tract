@@ -42,6 +42,12 @@ use tract_linalg::pack::{PackedFormat, PackedI8K4};
 const MIN_POINTS_AS_M: i64 = 16;
 const MIN_CHANNELS_AS_N: usize = 4;
 
+/// The plain format which panels of `format` are written in, or made from.
+fn plain_format(format: &dyn MMMInputFormat) -> Option<PackedFormat> {
+    let plain = format.downcast_ref::<PackedFormat>().cloned();
+    plain.or_else(|| format.from_plain().map(|from| from.plain))
+}
+
 /// Convolution of `input` by `kernel`, plus `bias`. Quantized convolutions take six more
 /// inputs: the zero points and scales of the input, the kernel and the output.
 ///
@@ -234,7 +240,7 @@ impl Conv {
         let b_fact = model.outlet_fact(x)?.clone();
 
         let (_geo, m, k, n) = self.compute_geo(&b_fact)?;
-        let (mmm, packing) = self.choose_impl(&b_fact, &a_fact, m, k, &n)?;
+        let (mmm, packing) = self.choose_impl(&b_fact, &a_fact, m, k, &n, None)?;
         let output_shape = self.pool_spec.output_shape(&b_fact.shape)?;
 
         let k0_fact = model.outlet_fact(k0)?;
@@ -390,7 +396,7 @@ impl Conv {
         let c_dt = crate::ops::matmul::output_type(x_fact.datum_type);
 
         let (_, m, k, n) = self.compute_geo(&x_fact)?;
-        let (mmm, packing) = self.choose_impl(&x_fact, &w_fact, m, k, &n)?;
+        let (mmm, packing) = self.choose_impl(&x_fact, &w_fact, m, k, &n, None)?;
         let geo_output_shape = self.pool_spec.output_shape(&x_fact.shape)?;
         let (mmm_output_shape, c_axis, h_axis) = self.mmm_output_shape(&geo_output_shape)?;
 
@@ -504,9 +510,9 @@ impl Conv {
         let (geo, m, k, n) = self.compute_geo(&x_fact)?;
         let input_as_a = self.reads_input_as_a(&x_fact, &w_fact, m, &n);
         let (mmm, packing) = if input_as_a {
-            self.choose_impl(&x_fact, &w_fact, n.to_usize()?, k, &m.to_dim())?
+            self.choose_impl(&x_fact, &w_fact, n.to_usize()?, k, &m.to_dim(), Some(true))?
         } else {
-            self.choose_impl(&x_fact, &w_fact, m, k, &n)?
+            self.choose_impl(&x_fact, &w_fact, m, k, &n, Some(false))?
         };
         let (a_format, b_format) = &mmm.packings()[packing];
         let input_format = if input_as_a { a_format } else { b_format }.clone();
@@ -574,12 +580,8 @@ impl Conv {
             .collect();
         let group_stride_bytes = (ci_per_group * c_stride) as isize * size_of_b;
         let (mmm_output_shape, c_axis, h_axis) = self.mmm_output_shape(&geo.output_shape)?;
-        let packer = input_format
-            .downcast_ref::<PackedFormat>()
-            .with_context(|| {
-                format_err!("Quand Im2Col expects regular packed format, got {input_format:?}")
-            })?
-            .clone();
+        let packer = plain_format(&*input_format)
+            .with_context(|| format!("Im2Col can not write {input_format:?}"))?;
         let axis_tap_masks = axis_tap_masks.unwrap_or_default();
         let all = u64::MAX >> (64 - taps.clamp(1, 64));
         let axis_interior = axis_tap_masks
@@ -592,6 +594,7 @@ impl Conv {
             .collect();
         let params = LazyIm2colParams {
             packer,
+            format: input_format,
             n_byte_offsets,
             k_byte_offsets,
             taps,
@@ -655,6 +658,8 @@ impl Conv {
         Ok((geo, m, k, n))
     }
 
+    /// The kernel and the packing. `gathered` says that a lazy im2col writes the input, as A or not,
+    /// which can do so in a format made from plain panels.
     fn choose_impl(
         &self,
         input_fact: &TypedFact,
@@ -662,6 +667,7 @@ impl Conv {
         m: usize,
         k: usize,
         n: &TDim,
+        gathered: Option<bool>,
     ) -> TractResult<(Box<dyn MatMatMul>, usize)> {
         let x_dt = input_fact.datum_type;
 
@@ -689,6 +695,16 @@ impl Conv {
                 .max_by_key(|(mmm, _)| mmm.mr() * mmm.nr())
                 .context("No matmul found")
         } else {
+            if let Some(as_a) = gathered {
+                let query = Query { allow_extractor: true, ..query.clone() };
+                if let Some((mmm, packing, None)) = tract_linalg::MmmDispatch::native().pick(&query)
+                {
+                    let (a, b) = &mmm.packings()[packing];
+                    if plain_format(if as_a { &**a } else { &**b }).is_some() {
+                        return Ok((mmm, packing));
+                    }
+                }
+            }
             let (mmm, packing, _) =
                 tract_linalg::MmmDispatch::native().pick(&query).context("No matmul found")?;
             Ok((mmm, packing))
@@ -2089,6 +2105,26 @@ mod test {
             check_padded_lazy(half, false, (4, 15, 17), 6, (3, 3), pad1(), 2, 1, 1)?;
             check_padded_lazy(half, false, (4, 12, 9), 6, (3, 3), pad1(), 1, 1, 2)?;
             check_padded_lazy(half, false, (2, 20, 20), 3, (9, 9), SameUpper, 1, 1, 1)?;
+        }
+        Ok(())
+    }
+
+    /// More values of k than are converted at once, by a kernel that does not read plain panels
+    /// where there is one.
+    #[test]
+    fn lazy_im2col_converts_block_by_block() -> TractResult<()> {
+        let one = tvec![1, 1];
+        let pad1 = crate::ops::cnn::PaddingSpec::Explicit(one.clone(), one.clone());
+        check_padded_lazy(false, false, (40, 12, 128), 32, (3, 3), pad1, 1, 1, 1)?;
+        let input = filled(&[1, 40, 12, 128], |i| i as f32);
+        let kernel = filled(&[32, 40, 3, 3], |i| i as f32);
+        let steps = Some(one);
+        let shape = tvec![3, 3];
+        let (model, _) =
+            run_lazy(NCHW, &input, &kernel, Valid, steps.clone(), steps, 1, 40, 32, shape, false)?;
+        let op = model.nodes().iter().find_map(|n| n.op_as::<LazyIm2Col>()).unwrap();
+        if tract_linalg::isa::native().has(tract_linalg::isa::Isa::X86_64AmxBf16) {
+            ensure!(!op.params.format.is::<PackedFormat>());
         }
         Ok(())
     }

@@ -6,8 +6,8 @@ use ndarray::*;
 use tract_itertools::Itertools;
 
 use tract_linalg::mmm::{
-    AsInputValue, EagerPackedInput, FusedSpec, MMMInputValue, MatMatMul, OutputStore,
-    OutputStoreSpec, PackedMatrixStorage, PanelExtractInput, PanelExtractor,
+    AsInputValue, EagerPackedInput, FusedSpec, MMMInputFormat, MMMInputValue, MatMatMul,
+    OutputStore, OutputStoreSpec, PackedMatrixStorage, PanelExtractInput, PanelExtractor,
 };
 use tract_linalg::multithread::{jobs_fill_executor, par_jobs};
 use tract_linalg::pack::PackedFormat;
@@ -168,10 +168,7 @@ impl ProtoFusedSpec {
                 } else {
                     AsInputValue::Borrowed(a)
                 };
-                assert!(
-                    b_packing.dyn_eq(b.format())
-                        || (b_packing.is::<PackedFormat>() && b_packing.r() == b.format().r())
-                );
+                assert!(reads(&**b_packing, b.format()));
                 debug_assert!(pa.k().to_dim().compatible_with(&geo.k.to_dim()));
                 debug_assert!(b.k().to_dim().compatible_with(&geo.k.to_dim()));
                 FusedSpec::AddMatMul {
@@ -243,14 +240,8 @@ impl ProtoFusedSpec {
                 #[cfg(debug_assertions)]
                 {
                     let (a_packing, b_packing) = &_mmm.packings()[packings[mode].0];
-                    debug_assert!(
-                        a_packing.dyn_eq(a.format())
-                            || (a_packing.is::<PackedFormat>() && a_packing.r() == a.format().r())
-                    );
-                    debug_assert!(
-                        b_packing.dyn_eq(b.format())
-                            || (b_packing.is::<PackedFormat>() && b_packing.r() == b.format().r())
-                    );
+                    debug_assert!(reads(&**a_packing, a.format()));
+                    debug_assert!(reads(&**b_packing, b.format()));
                 }
                 FusedSpec::AddMatMul {
                     a: AsInputValue::Borrowed(a),
@@ -398,6 +389,14 @@ impl ProtoFusedSpec {
             }
         }
     }
+}
+
+/// Whether a kernel that takes `packing` can read panels of `format`.
+fn reads(packing: &dyn MMMInputFormat, format: &dyn MMMInputFormat) -> bool {
+    use crate::ops::cnn::conv::LazyIm2colParams;
+    packing.dyn_eq(format)
+        || (packing.is::<PackedFormat>() && packing.r() == format.r())
+        || format.downcast_ref::<LazyIm2colParams>().is_some_and(|p| packing.dyn_eq(&*p.format))
 }
 
 fn dequantize_spec<'t>(

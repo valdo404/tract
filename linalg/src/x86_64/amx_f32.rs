@@ -19,6 +19,7 @@ use super::amx_int8_wide::{Aligned, CONFIG};
 use crate::WeightType;
 use crate::frame::mmm::*;
 use crate::generic::mmm::apply;
+use crate::pack::PackedFormat;
 
 const R: usize = 32;
 /// Values of k in a tile.
@@ -145,6 +146,24 @@ impl PackedBf16Pieces {
     }
 }
 
+unsafe fn convert_pairs(plain: *const u8, to: *mut u8) {
+    unsafe { PackedBf16Pieces { pairs: true }.pack_block(plain as _, R as isize, to) }
+}
+
+unsafe fn convert_runs(plain: *const u8, to: *mut u8) {
+    let mut block = Aligned([[0f32; K_TILE]; R]);
+    unsafe {
+        let plain = &*(plain as *const [[f32; R]; K_TILE]);
+        for (k, items) in plain.iter().enumerate() {
+            for (row, item) in block.0.iter_mut().zip(items) {
+                row[k] = *item;
+            }
+        }
+        let from = block.0.as_ptr() as *const f32;
+        PackedBf16Pieces { pairs: false }.pack_block(from, K_TILE as isize, to)
+    }
+}
+
 impl std::fmt::Display for PackedBf16Pieces {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         write!(f, "Bf16Pieces[{R}]{}", if self.pairs { "@pairs" } else { "" })
@@ -184,6 +203,12 @@ impl MMMInputFormat for PackedBf16Pieces {
     }
     fn k_stride_bytes(&self) -> Option<usize> {
         Some(BLOCK)
+    }
+    fn from_plain(&self) -> Option<FromPlain> {
+        Some(FromPlain {
+            plain: PackedFormat::new(f32::datum_type(), R, 64),
+            convert: if self.pairs { convert_pairs } else { convert_runs },
+        })
     }
     fn extract_at_mn_f16(&self, _: &EagerPackedInput, _: usize, _: &mut [f16]) -> TractResult<()> {
         bail!("no f16 extract")
@@ -573,6 +598,35 @@ mod test {
             let error = (terms().sum::<f64>() - *c as f64).abs();
             let bound = f32::EPSILON as f64 * terms().map(f64::abs).sum::<f64>();
             assert!(error < bound, "{i},{j}: {error:e} for {bound:e}");
+        }
+        Ok(())
+    }
+    /// Panels converted from plain ones are those the format packs by itself.
+    #[test]
+    fn conversions_from_plain_panels_pack_alike() -> TractResult<()> {
+        if !is_x86_feature_detected!("avx512bw") {
+            return Ok(());
+        }
+        let (k, mn) = (3 * K_TILE, 2 * R);
+        let items = (0..k * mn).map(|i| ((i * 7919 % 613) as f32 / 97. - 3.) * 1.0001);
+        let t = Tensor::from_shape(&[k, mn], &items.collect::<Vec<_>>())?;
+        for pairs in [false, true] {
+            let format = PackedBf16Pieces { pairs };
+            let FromPlain { plain, convert } = format.from_plain().unwrap();
+            let expected = format.prepare_one(&t, 0, 1)?;
+            let from = plain.prepare_one(&t, 0, 1)?;
+            for panel in 0..2 {
+                let mut to = Aligned([0u8; 3 * BLOCK]);
+                let from = from.panel_bytes(panel, None)?;
+                let expected = expected.panel_bytes(panel, None)?;
+                unsafe {
+                    for block in 0..3 {
+                        let from = from.add(block * K_TILE * plain.k_stride_bytes().unwrap());
+                        convert(from, to.0.as_mut_ptr().add(block * BLOCK));
+                    }
+                    ensure!(to.0 == *std::slice::from_raw_parts(expected, 3 * BLOCK));
+                }
+            }
         }
         Ok(())
     }
