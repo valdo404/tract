@@ -154,6 +154,7 @@ impl ExoticFact for LazyIm2colParams {
     }
 }
 
+/// Gathers `inputs[0]`. Taps outside of it read as the scalar `inputs[1]`, or as zero without it.
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
 pub struct LazyIm2Col {
     pub params: Arc<LazyIm2colParams>,
@@ -178,7 +179,8 @@ impl EvalOp for LazyIm2Col {
     op_out_of_plan!();
 
     fn eval(&self, _ctx: &EvalContext, inputs: TVec<TValue>) -> TractResult<TVec<TValue>> {
-        let tensor = args_1!(inputs);
+        let fill = fill_bytes(inputs.get(1).map(|fill| &**fill))?;
+        let tensor = inputs[0].clone();
         let dt = tensor.datum_type();
         let mut values: TVec<Box<dyn MMMInputValue>> = TVec::with_capacity(self.group);
         let k_max = self.params.k_byte_offsets.iter().copied().max().unwrap_or(0);
@@ -228,6 +230,7 @@ impl EvalOp for LazyIm2Col {
                 prefetch_panels,
                 group_offset_bytes,
                 k: 0..self.params.k_byte_offsets.len(),
+                fill,
             }));
         }
         let output = PackedMatrixStorage::new_batched(&[1, self.group], values).into_tensor(dt);
@@ -271,6 +274,18 @@ struct LazyIm2colInput {
     group_offset_bytes: isize,
     /// The values of k gathered: a range of `im2col.k_byte_offsets`.
     k: Range<usize>,
+    /// The item that taps outside the input read as, in the first bytes.
+    fill: [u8; 8],
+}
+
+/// The bytes of a scalar, or null ones, which are those of a zero.
+fn fill_bytes(fill: Option<&Tensor>) -> TractResult<[u8; 8]> {
+    let mut bytes = [0; 8];
+    if let Some(fill) = fill {
+        ensure!(fill.len() == 1 && fill.datum_type().size_of() <= bytes.len());
+        bytes[..fill.datum_type().size_of()].copy_from_slice(fill.try_as_plain_ram()?.as_bytes());
+    }
+    Ok(bytes)
 }
 
 impl Display for LazyIm2colInput {
@@ -281,7 +296,8 @@ impl Display for LazyIm2colInput {
 
 impl Hash for LazyIm2colInput {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        (self.tensor.as_bytes(), &self.im2col, self.group_offset_bytes, &self.k).hash(state);
+        (self.tensor.as_bytes(), &self.im2col, self.group_offset_bytes, &self.k, self.fill)
+            .hash(state);
     }
 }
 
@@ -289,6 +305,11 @@ unsafe impl Send for LazyIm2colInput {}
 unsafe impl Sync for LazyIm2colInput {}
 
 impl LazyIm2colInput {
+    fn fill<T: Datum + Copy>(&self) -> T {
+        debug_assert!(size_of::<T>() <= self.fill.len());
+        unsafe { (self.fill.as_ptr() as *const T).read_unaligned() }
+    }
+
     /// Whether the points of `n_range` are read from consecutive elements of the input.
     fn is_run<T>(&self, n_range: &Range<isize>) -> bool {
         self.run_step(n_range) == Some(size_of::<T>() as isize)
@@ -362,7 +383,7 @@ impl LazyIm2colInput {
     }
 
     /// The gather of a wide panel point by point. `masks` holds the taps inside the input for
-    /// each point, if some are not: these read as zero.
+    /// each point, if some are not: these read as the fill.
     fn input_points<T: Datum + Copy>(
         &self,
         writer: &mut impl PackingWriter<T>,
@@ -373,7 +394,8 @@ impl LazyIm2colInput {
         let taps = self.im2col.taps;
         let offsets = &self.im2col.n_byte_offsets[n_range.start as usize..n_range.end as usize];
         let all = masks.map_or(u64::MAX, |masks| masks.iter().fold(u64::MAX, |a, b| a & b));
-        let mut row = [T::default(); 64];
+        let fill = self.fill::<T>();
+        let mut row = [fill; 64];
         let row = &mut row[..offsets.len()];
         unsafe {
             let ptr = self.tensor.as_ptr_unchecked::<u8>().offset(self.group_offset_bytes);
@@ -386,7 +408,7 @@ impl LazyIm2colInput {
                         *item = if mask & tap != 0 {
                             *(ptr.wrapping_offset(*offset) as *const T)
                         } else {
-                            T::default()
+                            fill
                         };
                     }
                 } else {
@@ -728,7 +750,7 @@ impl LazyIm2colInput {
 
 impl LazyIm2colInput {
     /// The gather of a wide border panel: each tap's points are cut once in runs, either of
-    /// consecutive elements of the input or outside of it, then copied or zeroed run by run.
+    /// consecutive elements of the input or outside of it, then copied or filled run by run.
     fn input_checked_runs<T: Datum + Copy>(
         &self,
         writer: &mut impl PackingWriter<T>,
@@ -756,7 +778,7 @@ impl LazyIm2colInput {
                 runs
             })
             .collect();
-        let zeros = [T::default(); 64];
+        let outside = [self.fill::<T>(); 64];
         unsafe {
             let ptr = self.tensor.as_ptr_unchecked::<u8>().offset(self.group_offset_bytes);
             for k in k_range.start as usize..k_range.end as usize {
@@ -767,14 +789,14 @@ impl LazyIm2colInput {
                             ptr.wrapping_offset(*offset) as *const T,
                             *len,
                         ),
-                        None => &zeros[..*len],
+                        None => &outside[..*len],
                     });
                 }
             }
         }
     }
 
-    /// The gather of a border panel: a tap outside the input writes zero. Most taps of a border
+    /// The gather of a border panel: a tap outside the input writes the fill. Most taps of a border
     /// panel are inside the input for all of its points, so each tap's points are summed up
     /// once and a fully inside tap row gathers without a per-element check.
     fn input_checked<T: Datum + Copy>(
@@ -809,16 +831,16 @@ impl LazyIm2colInput {
                         writer.write(*(ptr.wrapping_offset(*offset) as *const T));
                     }
                 } else {
-                    // An outside lane reads the zero below instead of its own address, so the
+                    // An outside lane reads the item below instead of its own address, so the
                     // row keeps the branchless gather.
                     let bit = 1u64 << t;
-                    let zero = T::default();
-                    let zero = &zero as *const T;
+                    let fill = self.fill::<T>();
+                    let fill = &fill as *const T;
                     let at = |i: usize| {
                         if masks[i] & bit != 0 {
                             ptr.wrapping_offset(n_offsets[i]) as *const T
                         } else {
-                            zero
+                            fill
                         }
                     };
                     let mut i = 0;
@@ -951,4 +973,71 @@ impl LazyIm2colInput {
             self.write(&mut writer, k_range, mn_range);
         }
     }
+}
+
+/// The sums over k of what a [`LazyIm2Col`] of i8 gathers from the same inputs, by group and point.
+///
+/// Channels must be contiguous planes: these are summed up once, and each point then reads a few
+/// sums only.
+#[derive(Clone, Debug, Hash, PartialEq, Eq)]
+pub struct LazyIm2ColSum {
+    pub im2col: LazyIm2Col,
+    /// Items of a channel.
+    pub plane: usize,
+}
+
+impl Op for LazyIm2ColSum {
+    fn name(&self) -> StaticName {
+        "LazyIm2colSum".into()
+    }
+
+    op_as_typed_op!();
+}
+
+impl EvalOp for LazyIm2ColSum {
+    op_out_of_plan!();
+
+    fn eval(&self, _ctx: &EvalContext, inputs: TVec<TValue>) -> TractResult<TVec<TValue>> {
+        let (input, fill) = args_2!(inputs);
+        let params = &self.im2col.params;
+        let fill = *fill.try_as_plain_ram()?.to_scalar::<i8>()? as i32;
+        let input = input.try_as_plain_ram()?;
+        let points = params.n_byte_offsets.len();
+        let channels = params.k_byte_offsets.len() / params.taps;
+        let mut sums = Tensor::zero::<i32>(&[1, self.im2col.group, points])?;
+        let mut plane = vec![0i32; self.plane];
+        let mut masks = vec![u64::MAX; points];
+        if !params.axis_tap_masks.is_empty() {
+            point_tap_masks(&params.axis_tap_masks, params.taps, 0..points, &mut masks);
+        }
+        let mut sums_ram = sums.try_as_plain_ram_mut()?;
+        let by_group = sums_ram.as_slice_mut::<i32>()?.chunks_exact_mut(points);
+        for (group, sums) in by_group.enumerate() {
+            let group = &input.as_slice::<i8>()?[group * self.im2col.group_stride_bytes as usize..];
+            plane.fill(0);
+            tract_linalg::sum_i8::add_rows(&mut plane, group, self.plane, channels);
+            for (tap, offset) in params.k_byte_offsets[..params.taps].iter().enumerate() {
+                let bit = if tap < 64 { 1 << tap } else { 0 };
+                for ((sum, n_offset), mask) in
+                    sums.iter_mut().zip(&params.n_byte_offsets).zip(&masks)
+                {
+                    *sum += if *mask == u64::MAX || mask & bit != 0 {
+                        plane[(offset + n_offset) as usize]
+                    } else {
+                        fill * channels as i32
+                    };
+                }
+            }
+        }
+        Ok(tvec!(sums.into_tvalue()))
+    }
+}
+
+impl TypedOp for LazyIm2ColSum {
+    fn output_facts(&self, inputs: &[&TypedFact]) -> TractResult<TVec<TypedFact>> {
+        ensure!(inputs.iter().all(|fact| fact.datum_type == i8::datum_type()));
+        let points = self.im2col.params.n_byte_offsets.len();
+        Ok(tvec!(i32::fact([1, self.im2col.group, points])))
+    }
+    as_op!();
 }

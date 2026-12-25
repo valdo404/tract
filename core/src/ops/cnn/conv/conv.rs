@@ -13,8 +13,8 @@ use crate::ops::cast::cast;
 use crate::ops::cnn::PaddingSpec::*;
 use crate::ops::cnn::Patch;
 use crate::ops::cnn::conv::block_quant::{BlockQuantIntoShape, SplitGroupBlockQuant};
-use crate::ops::cnn::conv::lazy_im2col::LazyIm2Col;
 use crate::ops::cnn::conv::lazy_im2col::LazyIm2colParams;
+use crate::ops::cnn::conv::lazy_im2col::{LazyIm2Col, LazyIm2ColSum};
 use crate::ops::cnn::wire_reshape_bias_for_bin;
 use crate::ops::einsum::EinSum;
 use crate::ops::math::{Add, Div, Mul, Sub};
@@ -240,7 +240,7 @@ impl Conv {
         let a_fact = model.outlet_fact(kernel)?.clone();
         let b_fact = model.outlet_fact(x)?.clone();
 
-        let (_geo, m, k, n) = self.compute_geo(&b_fact)?;
+        let (geo, m, k, n) = self.compute_geo(&b_fact)?;
         let (mmm, packing) = self.choose_impl(&b_fact, &a_fact, m, k, &n, None)?;
         let output_shape = self.pool_spec.output_shape(&b_fact.shape)?;
 
@@ -274,18 +274,24 @@ impl Conv {
 
         let abc_scale = qmm::combine_scales(model, name, k_scale, x_scale, y_scale)?;
 
-        let im2col = model.wire_node(
-            format!("{name}.im2col"),
-            Im2Col::new(
-                self.pool_spec.clone(),
-                self.group,
-                k,
-                &b_fact.shape,
-                mmm.clone(),
-                packing,
-            )?,
-            &[x, x0],
-        )?[0];
+        let lazy = self.quant_lazy_im2col(&b_fact, &geo, &*mmm.packings()[packing].1)?;
+        let im2col = if let Some(LazyIm2ColSum { im2col, .. }) = &lazy {
+            let fill = model.wire_node(format!("{name}.fill"), cast(i8::datum_type()), &[x0])?[0];
+            model.wire_node(format!("{name}.lazyIm2col"), im2col.clone(), &[x, fill])?[0]
+        } else {
+            model.wire_node(
+                format!("{name}.im2col"),
+                Im2Col::new(
+                    self.pool_spec.clone(),
+                    self.group,
+                    k,
+                    &b_fact.shape,
+                    mmm.clone(),
+                    packing,
+                )?,
+                &[x, x0],
+            )?[0]
+        };
 
         let g_o_ihw = self.wire_kernel_as_g_o_ihw(model, name, kernel)?;
         let kernel_dt = model.outlet_fact(g_o_ihw[0])?.datum_type;
@@ -312,16 +318,18 @@ impl Conv {
             &sum_ker_n_g_c,
         )?;
 
-        ensure!(
-            mmm.packings()[packing].1.downcast_ref::<PackedFormat>().is_some()
-                || mmm.packings()[packing].1.downcast_ref::<PackedI8K4>().is_some(),
-            "Im2Col/QSumB support PackedFormat or PackedI8K4 activation packings"
-        );
-        let mut sum_x = model.wire_node(
-            format!("{name}.sum_x"),
-            super::QSumB { dt: b_fact.datum_type, n, r: mmm.nr(), k },
-            &[im2col],
-        )?;
+        let mut sum_x = if let Some(sum) = lazy {
+            let inputs = model.node(im2col.node).inputs.clone();
+            model.wire_node(format!("{name}.sum_x"), sum, &inputs)?
+        } else {
+            ensure!(
+                mmm.packings()[packing].1.downcast_ref::<PackedFormat>().is_some()
+                    || mmm.packings()[packing].1.downcast_ref::<PackedI8K4>().is_some(),
+                "Im2Col/QSumB support PackedFormat or PackedI8K4 activation packings"
+            );
+            let op = super::QSumB { dt: b_fact.datum_type, n, r: mmm.nr(), k };
+            model.wire_node(format!("{name}.sum_x"), op, &[im2col])?
+        };
         // sum_b is N,G,HW. make it N,HW,G,C or N,G,C,HW
         sum_x = model.wire_node(format!("{name}.add_c"), AxisOp::Add(2), &sum_x)?;
         if self.pool_spec.data_format.c_is_last() {
@@ -566,49 +574,12 @@ impl Conv {
                 .into_owned();
         }
         let c_dt = crate::ops::matmul::output_type(x_fact.datum_type);
-        let c_stride = input_shape.c_stride();
-        let size_of_b = x_fact.datum_type.size_of() as isize;
-        let n_byte_offsets: Vec<isize> =
-            geo.patch.centers_offsets().into_iter().map(|x| x * size_of_b).collect();
-        // For grouped convs, k offsets cover one group's input slice (ci_per_group channels);
-        // each group reads from a different base offset (group_stride_bytes apart).
-        let ci_per_group = self.input_channels() / self.group;
-        let k_byte_offsets: Vec<isize> = (0..ci_per_group)
-            .flat_map(|ici| {
-                geo.patch
-                    .standard_layout_data_field
-                    .iter()
-                    .map(move |x| (x + (ici * c_stride) as isize) * size_of_b)
-            })
-            .collect();
-        let group_stride_bytes = (ci_per_group * c_stride) as isize * size_of_b;
         let (mmm_output_shape, c_axis, h_axis) = self.mmm_output_shape(&geo.output_shape)?;
-        let packer = plain_format(&*input_format)
-            .with_context(|| format!("Im2Col can not write {input_format:?}"))?;
         let axis_tap_masks = axis_tap_masks.unwrap_or_default();
-        let all = u64::MAX >> (64 - taps.clamp(1, 64));
-        let axis_interior = axis_tap_masks
-            .iter()
-            .map(|axis| {
-                let start = axis.iter().position(|m| *m == all).unwrap_or(axis.len());
-                let end = axis.iter().rposition(|m| *m == all).map_or(start, |e| e + 1);
-                start..end.max(start)
-            })
-            .collect();
-        let params = LazyIm2colParams {
-            packer,
-            format: input_format,
-            n_byte_offsets,
-            k_byte_offsets,
-            taps,
-            axis_tap_masks,
-            axis_interior,
-        };
-        let x = model.wire_node(
-            format!("{name}.lazyIm2col"),
-            LazyIm2Col { params: Arc::new(params), group: self.group, group_stride_bytes },
-            &[x],
-        )?[0];
+        let c_stride = input_shape.c_stride();
+        let op =
+            self.lazy_im2col(&geo, *c_stride, x_fact.datum_type, input_format, axis_tap_masks)?;
+        let x = model.wire_node(format!("{name}.lazyIm2col"), op, &[x])?[0];
 
         let kernel = self.wire_kernel_as_g_o_ihw(model, name, kernel)?[0];
         let wire = self.wire_mm_weights_bias(
@@ -630,6 +601,77 @@ impl Conv {
         let wire = self.wire_remove_group(model, name, &wire, &mmm_output_shape, c_axis)?;
         let wire = self.wire_rm_n_if_needed(model, name, &wire)?;
         Self::wire_geo_reshape(model, name, &wire, &geo.output_shape)
+    }
+
+    /// The lazy im2col over `geo`. `axis_tap_masks` is empty if no tap is out of the input.
+    fn lazy_im2col(
+        &self,
+        geo: &ConcretePoolGeometry,
+        c_stride: usize,
+        dt: DatumType,
+        format: Box<dyn MMMInputFormat>,
+        axis_tap_masks: Vec<Vec<u64>>,
+    ) -> TractResult<LazyIm2Col> {
+        let size_of_b = dt.size_of() as isize;
+        let taps = geo.patch.standard_layout_data_field.len();
+        let n_byte_offsets: Vec<isize> =
+            geo.patch.centers_offsets().into_iter().map(|x| x * size_of_b).collect();
+        // For grouped convs, k offsets cover one group's input slice (ci_per_group channels);
+        // each group reads from a different base offset (group_stride_bytes apart).
+        let ci_per_group = self.input_channels() / self.group;
+        let k_byte_offsets: Vec<isize> = (0..ci_per_group)
+            .flat_map(|ici| {
+                geo.patch
+                    .standard_layout_data_field
+                    .iter()
+                    .map(move |x| (x + (ici * c_stride) as isize) * size_of_b)
+            })
+            .collect();
+        let group_stride_bytes = (ci_per_group * c_stride) as isize * size_of_b;
+        let packer =
+            plain_format(&*format).with_context(|| format!("Im2Col can not write {format:?}"))?;
+        let all = u64::MAX >> (64 - taps.clamp(1, 64));
+        let axis_interior = axis_tap_masks
+            .iter()
+            .map(|axis| {
+                let start = axis.iter().position(|m| *m == all).unwrap_or(axis.len());
+                let end = axis.iter().rposition(|m| *m == all).map_or(start, |e| e + 1);
+                start..end.max(start)
+            })
+            .collect();
+        let params = LazyIm2colParams {
+            packer,
+            format,
+            n_byte_offsets,
+            k_byte_offsets,
+            taps,
+            axis_tap_masks,
+            axis_interior,
+        };
+        Ok(LazyIm2Col { params: Arc::new(params), group: self.group, group_stride_bytes })
+    }
+
+    /// The lazy im2col of a quantized input, the taps out of it reading as its zero point, if its
+    /// panels can be gathered this way.
+    fn quant_lazy_im2col(
+        &self,
+        x: &TypedFact,
+        geo: &PoolGeometry,
+        format: &dyn MMMInputFormat,
+    ) -> TractResult<Option<LazyIm2ColSum>> {
+        let is_depthwise = self.group > 1 && self.group == self.input_channels();
+        rule_if!(!is_depthwise && !self.pool_spec.data_format.c_is_last());
+        rule_if!(self.pool_spec.kernel_shape.iter().product::<usize>() <= 64 && format.r() <= 64);
+        rule_if!(x.datum_type == i8::datum_type() && plain_format(format).is_some());
+        rule_if_some!(shape = x.shape.as_concrete());
+        let input_shape: DataShape = self.pool_spec.data_format.shape(shape.into())?;
+        rule_if!(input_shape.n().is_none_or(|n| *n == 1));
+        let geo = geo.to_concrete(shape)?;
+        let c_stride = *input_shape.c_stride();
+        let masks = axis_tap_masks(&geo.patch);
+        let im2col =
+            self.lazy_im2col(&geo, c_stride, x.datum_type, dyn_clone::clone_box(format), masks)?;
+        Ok(Some(LazyIm2ColSum { im2col, plane: c_stride }))
     }
 
     /// Whether a lazy im2col is better used as the A operand, the weights as B: when the kernels
@@ -2076,6 +2118,21 @@ mod test {
             ensure!(*found == expected, "{ix:?}: {found} instead of {expected}");
         }
         Ok(model)
+    }
+
+    #[test]
+    fn quantized_conv_gathers_lazily() -> TractResult<()> {
+        for (input, oc, kernel, stride, group) in [
+            ((3, 40, 41), 5, 3, 1, 1),
+            ((7, 29, 30), 33, 3, 2, 1),
+            ((3, 30, 30), 8, 7, 2, 1),
+            ((6, 9, 9), 8, 3, 1, 2),
+            ((300, 5, 5), 4, 3, 1, 1),
+        ] {
+            let model = check_quantized(input, oc, kernel, stride, group)?;
+            ensure!(model.nodes().iter().any(|n| n.op_is::<LazyIm2Col>()));
+        }
+        Ok(())
     }
 
     #[test]
