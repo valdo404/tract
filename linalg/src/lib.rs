@@ -61,6 +61,7 @@ pub mod knobs;
 pub mod multithread;
 pub mod quantize;
 pub mod state_space;
+pub mod sum_i8;
 pub mod topology;
 mod vectorized;
 pub mod winograd_f16;

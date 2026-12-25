@@ -7,7 +7,6 @@ use tract_linalg::mmm::StoreAxis;
 use tract_linalg::strided_rows::StridedRows;
 
 use super::*;
-use crate::ops::cast::cast;
 use crate::ops::math::add;
 use crate::ops::matmul::ModePicker;
 use crate::ops::matmul::optimized::{
@@ -17,7 +16,8 @@ use crate::ops::matmul::pack::{OptMatMulPack, OptSimpleMatMulPack};
 use crate::ops::matmul::quant::{
     combine_scales, compensate_zero_points, requant, wire_ensure_q8_flavour,
 };
-use crate::ops::nn::{Reduce, Reducer};
+use crate::ops::matmul::sum_i8::SumI8;
+use crate::ops::nn::Reducer;
 
 pub fn merge_consecutive_same_role_axes(model: &mut TypedModel) -> TractResult<()> {
     Rewriter::default()
@@ -891,14 +891,11 @@ fn wire_sum_over_k(
     input: OutletId,
     axis: usize,
 ) -> TractResult<TVec<OutletId>> {
-    let reduce = Reduce::new(tvec!(axis), Reducer::Sum);
     if let Some(k) = patch.outlet_fact(input)?.konst.clone() {
-        let sum = reduce.reducer.reduce(&[axis], &*k.cast_to::<i32>()?)?;
+        let sum = Reducer::Sum.reduce(&[axis], &*k.cast_to::<i32>()?)?;
         return Ok(tvec!(patch.add_const(format!("{name}.sum_{operand}"), sum)?));
     }
-    let as_i32 =
-        patch.wire_node(format!("{name}.{operand}_as_i32"), cast(i32::datum_type()), &[input])?;
-    patch.wire_node(format!("{name}.sum_{operand}"), reduce, &as_i32)
+    patch.wire_node(format!("{name}.sum_{operand}"), SumI8 { axis }, &[input])
 }
 
 fn dequant(
