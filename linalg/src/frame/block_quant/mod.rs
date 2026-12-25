@@ -19,6 +19,7 @@ mod iq2_s_kgrid;
 mod opaque;
 mod q20t;
 mod q4_0;
+pub mod q4_0_dot;
 mod q4_k_zip;
 mod q5_k_zip;
 mod q6_k_zip;
@@ -218,6 +219,8 @@ pub struct PackedBlockQuantFormat {
     pub r: usize,
     pub zip: usize,
     pub scales_at_end: bool,
+    /// Codes by groups of four `k` for integer dot products, see [`q4_0_dot`].
+    pub by_groups: bool,
 }
 
 impl PartialEq for PackedBlockQuantFormat {
@@ -226,6 +229,7 @@ impl PartialEq for PackedBlockQuantFormat {
             && self.r == other.r
             && self.zip == other.zip
             && self.scales_at_end == other.scales_at_end
+            && self.by_groups == other.by_groups
     }
 }
 
@@ -240,6 +244,9 @@ impl Display for PackedBlockQuantFormat {
         if self.scales_at_end {
             write!(f, "Se")?;
         }
+        if self.by_groups {
+            write!(f, "G4")?;
+        }
         Ok(())
     }
 }
@@ -252,7 +259,12 @@ impl Debug for PackedBlockQuantFormat {
 
 impl PackedBlockQuantFormat {
     pub fn new(bq: &dyn BlockQuant, r: usize, zip: usize, scales_at_end: bool) -> Self {
-        PackedBlockQuantFormat { bq: clone_box(bq), r, zip, scales_at_end }
+        PackedBlockQuantFormat { bq: clone_box(bq), r, zip, scales_at_end, by_groups: false }
+    }
+
+    /// The layout of [`q4_0_dot`], for Q4_0 only.
+    pub fn by_groups(bq: &q4_0::BaseQ4_0, r: usize) -> Self {
+        PackedBlockQuantFormat { by_groups: true, ..Self::new(bq, r, 0, false) }
     }
 
     pub fn simulate_precision_loss(
@@ -264,6 +276,9 @@ impl PackedBlockQuantFormat {
     }
 
     pub fn pack(&self, input: &[u8], k: usize) -> TractResult<EagerPackedInput> {
+        if self.by_groups {
+            return q4_0_dot::pack_weights(self, input, k);
+        }
         self.bq.pack(input, k, self.r, self.zip, self.scales_at_end)
     }
 }
@@ -361,6 +376,10 @@ impl MMMInputFormat for PackedBlockQuantFormat {
         mn: usize,
         slice: &mut [f16],
     ) -> TractResult<()> {
+        if self.by_groups {
+            ensure!(slice.len() == data.fact.k);
+            return q4_0_dot::extract_row(self.r, data, mn, |k, x| slice[k] = f16::from_f32(x));
+        }
         self.bq.extract_at_mn_f16(data, mn, slice)
     }
 
@@ -370,6 +389,10 @@ impl MMMInputFormat for PackedBlockQuantFormat {
         mn: usize,
         slice: &mut [f32],
     ) -> TractResult<()> {
+        if self.by_groups {
+            ensure!(slice.len() == data.fact.k);
+            return q4_0_dot::extract_row(self.r, data, mn, |k, x| slice[k] = x);
+        }
         self.bq.extract_at_mn_f32(data, mn, slice)
     }
 }

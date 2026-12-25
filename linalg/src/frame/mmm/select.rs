@@ -223,6 +223,7 @@ impl MmmDispatch {
                     && query.store.is_none_or(|s| mmm.stores().contains(&s))
             })
             .flat_map(|mmm| mmm.packings().iter().enumerate().map(move |(ix, p)| (mmm, ix, p)))
+            .filter(|(mmm, ix, _)| mmm.selectable(*ix))
             .filter(|(_, _, (_, b))| {
                 b.precursor().as_dt().is_some_and(|dt| dt == query.activation.unquantized())
             })
