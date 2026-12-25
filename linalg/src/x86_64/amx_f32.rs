@@ -19,7 +19,7 @@ use super::amx_int8_wide::{Aligned, CONFIG};
 use crate::WeightType;
 use crate::frame::mmm::*;
 use crate::generic::mmm::apply;
-use crate::pack::PackedFormat;
+use crate::pack::{PackedFormat, pack_by_panel};
 
 const R: usize = 32;
 /// Values of k in a tile.
@@ -96,31 +96,27 @@ impl PackedBf16Pieces {
         }
     }
 
-    fn pack_view(
+    fn pack_all(
         &self,
+        packed: &mut [u8],
         t: &TensorView,
         k_axis: usize,
         mn_axis: usize,
-    ) -> TractResult<EagerPackedInput> {
-        ensure!(t.datum_type() == f32::datum_type());
+    ) -> TractResult<()> {
         let (k, mn) = (t.shape()[k_axis], t.shape()[mn_axis]);
         let (k_stride, mn_stride) = (t.strides()[k_axis], t.strides()[mn_axis]);
-        let panel_bytes = self.panel_bytes(k);
-        let panels = mn.div_ceil(R);
-        let mut packed = unsafe { Blob::new_for_size_and_align(panels * panel_bytes, 64) };
         let (inner, outer) = if self.pairs { (mn_stride, k_stride) } else { (k_stride, mn_stride) };
-        let mut buffer = Aligned([[0f32; 32]; 32]);
-        for panel in 0..panels {
+        let source = unsafe { t.as_ptr_unchecked::<f32>() } as usize;
+        pack_by_panel(packed, self.panel_bytes(k), k * mn * size_of::<f32>(), |panel, to| {
+            let mut buffer = Aligned([[0f32; 32]; 32]);
             let width = R.min(mn - panel * R);
-            for block in 0..k.div_ceil(K_TILE) {
+            for (block, to) in to.chunks_exact_mut(BLOCK).enumerate() {
                 let depth = K_TILE.min(k - block * K_TILE);
+                let at = (panel * R) as isize * mn_stride + (block * K_TILE) as isize * k_stride;
+                let from = (source as *const f32).wrapping_offset(at);
                 unsafe {
-                    let from = t.as_ptr_unchecked::<f32>().offset(
-                        (panel * R) as isize * mn_stride + (block * K_TILE) as isize * k_stride,
-                    );
-                    let to = packed.as_mut_ptr().add(panel * panel_bytes + block * BLOCK);
                     if inner == 1 && width == R && depth == K_TILE {
-                        self.pack_block(from, outer, to);
+                        self.pack_block(from, outer, to.as_mut_ptr());
                         continue;
                     }
                     let (inners, outers) = if self.pairs { (width, depth) } else { (depth, width) };
@@ -133,10 +129,24 @@ impl PackedBf16Pieces {
                             *item = *from.offset(ix as isize * inner);
                         }
                     }
-                    self.pack_block(buffer.0.as_ptr() as *const f32, 32, to);
+                    self.pack_block(buffer.0.as_ptr() as *const f32, 32, to.as_mut_ptr());
                 }
             }
-        }
+        })
+    }
+
+    fn pack_view(
+        &self,
+        t: &TensorView,
+        k_axis: usize,
+        mn_axis: usize,
+    ) -> TractResult<EagerPackedInput> {
+        ensure!(t.datum_type() == f32::datum_type());
+        let (k, mn) = (t.shape()[k_axis], t.shape()[mn_axis]);
+        let panel_bytes = self.panel_bytes(k);
+        let bytes = mn.div_ceil(R) * panel_bytes;
+        let mut packed = unsafe { Blob::new_for_size_and_align(bytes, 64) };
+        self.pack_all(packed.as_bytes_mut(), t, k_axis, mn_axis)?;
         Ok(EagerPackedInput {
             fact: PackedExoticFact { format: Box::new(self.clone()), mn: mn.to_dim(), k },
             packed: packed.into(),
@@ -601,6 +611,23 @@ mod test {
         }
         Ok(())
     }
+    #[cfg(feature = "multithread-mm")]
+    #[test]
+    fn packs_alike_on_any_number_of_threads() -> TractResult<()> {
+        use crate::multithread::{Executor, multithread_tract_scope};
+        if !is_x86_feature_detected!("avx512bw") {
+            return Ok(());
+        }
+        let items = (0..515 * 600usize).map(|i| (i * 7919 % 613) as f32 / 97. - 3.);
+        let t = Tensor::from_shape(&[515, 600], &items.collect::<Vec<_>>())?;
+        for (pairs, k_axis) in [(false, 0), (false, 1), (true, 0), (true, 1)] {
+            let format = PackedBf16Pieces { pairs };
+            let pack = || format.pack_view(&t.view(), k_axis, 1 - k_axis).map(|it| it.packed);
+            ensure!(pack()? == multithread_tract_scope(Executor::multithread(4), pack)?);
+        }
+        Ok(())
+    }
+
     /// Panels converted from plain ones are those the format packs by itself.
     #[test]
     fn conversions_from_plain_panels_pack_alike() -> TractResult<()> {

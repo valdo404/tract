@@ -47,6 +47,29 @@ fn should_parallel_pack(panels: usize, bytes: usize, elements: usize) -> bool {
     }
 }
 
+/// Runs `pack` over the panels of `packed`, by chunks across the threads if there are enough of the
+/// `input_bytes` to pack. It gets the rank of a panel and its bytes.
+pub(crate) fn pack_by_panel(
+    packed: &mut [u8],
+    panel_bytes: usize,
+    input_bytes: usize,
+    pack: impl Fn(usize, &mut [u8]) + Sync + Send,
+) -> TractResult<()> {
+    if panel_bytes == 0 {
+        return Ok(());
+    }
+    let chunk = |first: usize, chunk: &mut [u8]| {
+        let panels = chunk.chunks_exact_mut(panel_bytes).enumerate();
+        panels.for_each(|(ix, panel)| pack(first + ix, panel));
+        Ok(())
+    };
+    if should_parallel_pack(packed.len() / panel_bytes, input_bytes, input_bytes) {
+        crate::multithread::par_chunks_mut(packed, panel_bytes, input_bytes, chunk)
+    } else {
+        chunk(0, packed)
+    }
+}
+
 #[derive(Clone, Eq, PartialEq, Hash)]
 pub struct PackedFormat {
     pub dt: DatumType,
@@ -1301,6 +1324,59 @@ impl PackedI8K4 {
     ) -> KOut4Writer<'p, T> {
         KOut4Writer::new(pb, self.r, self.panel(k), mn)
     }
+    fn pack_all(
+        &self,
+        packed: &mut [u8],
+        t: &TensorView,
+        k_axis: usize,
+        mn_axis: usize,
+    ) -> TractResult<()> {
+        let (k, mn) = (t.shape()[k_axis], t.shape()[mn_axis]);
+        let (k_stride, mn_stride) = (t.strides()[k_axis], t.strides()[mn_axis]);
+        let interleave = self.interleave_rows();
+        let source = unsafe { t.as_ptr_unchecked::<u8>() } as usize;
+        pack_by_panel(packed, self.panel(k), k * mn, |panel, to| {
+            let first = panel * self.r;
+            let width = self.r.min(mn - first);
+            for (block, to) in to.chunks_exact_mut(4 * self.r).enumerate() {
+                let depth = (k - 4 * block).min(4);
+                let at = (4 * block) as isize * k_stride + first as isize * mn_stride;
+                let from = (source as *const u8).wrapping_offset(at);
+                if width < self.r || depth < 4 {
+                    to.fill(0);
+                }
+                unsafe {
+                    match interleave {
+                        Some(interleave) if mn_stride == 1 && width == self.r && depth == 4 => {
+                            interleave(from, k_stride, to.as_mut_ptr())
+                        }
+                        _ => {
+                            for (ix, group) in to.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                                if ix == width {
+                                    break;
+                                }
+                                let from = from.offset(ix as isize * mn_stride);
+                                for (ix, item) in group.iter_mut().enumerate().take(depth) {
+                                    *item = *from.offset(ix as isize * k_stride);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        })
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn interleave_rows(&self) -> Option<unsafe fn(*const u8, isize, *mut u8)> {
+        match self.r {
+            8 => Some(interleave_rows::<8>),
+            16 => Some(interleave_rows::<16>),
+            32 => Some(interleave_rows::<32>),
+            _ => None,
+        }
+    }
+
     // K=4-inner pack from a (possibly strided) view: out[(k/4)*r*4 + m*4 + (k%4)] = src[m,k].
     pub fn pack_view(
         &self,
@@ -1311,40 +1387,13 @@ impl PackedI8K4 {
         ensure!(k_axis != mn_axis, "k_axis and mn_axis must differ (both are {k_axis})");
         let k = t.shape()[k_axis];
         let mn = t.shape()[mn_axis];
-        let kp = k.div_ceil(4) * 4;
-        let pl = kp * self.r;
-        let panels = mn.div_ceil(self.r);
-        let st = t.strides();
-        let mut blob = unsafe { Blob::new_for_size_and_align(panels * pl, self.align) };
-        blob.as_bytes_mut().fill(0);
-        let (ks, ms) = (st[k_axis], st[mn_axis]);
-        let kblocks = kp / 4;
-        unsafe {
-            let src = t.as_ptr_unchecked::<i8>();
-            let dst = blob.as_mut_ptr() as *mut i8;
-            for p in 0..panels {
-                let pw = self.r.min(mn - p * self.r);
-                let panel = dst.add(p * pl);
-                let mn0 = (p * self.r) as isize;
-                for kb in 0..kblocks {
-                    for kr in 0..4 {
-                        let kk = kb * 4 + kr;
-                        if kk >= k {
-                            break;
-                        }
-                        let srow = src.offset(kk as isize * ks + mn0 * ms);
-                        let dcol = panel.add(kb * self.r * 4 + kr);
-                        for lm in 0..pw {
-                            *dcol.add(lm * 4) = *srow.offset(lm as isize * ms);
-                        }
-                    }
-                }
-            }
-        }
+        let panel_bytes = self.panel(k);
+        let mut blob = unsafe { Blob::new_for_size_and_align(self.len(k, mn), self.align) };
+        self.pack_all(blob.as_bytes_mut(), t, k_axis, mn_axis)?;
         Ok(Box::new(EagerPackedInput {
             fact: PackedExoticFact { format: Box::new(self.clone()), mn: mn.to_dim(), k },
             packed: blob.into(),
-            panel_bytes: pl,
+            panel_bytes,
             mn,
         }))
     }
@@ -1354,15 +1403,21 @@ impl std::fmt::Display for PackedI8K4 {
         write!(f, "I8K4[{}]", self.r)
     }
 }
-/// Four rows of `R` items, as `R` groups of four.
-unsafe fn interleave_rows<const R: usize>(from: *const u8, to: *mut u8) {
+/// Four rows of `R` items, `stride` apart, as `R` groups of four.
+unsafe fn interleave_rows<const R: usize>(from: *const u8, stride: isize, to: *mut u8) {
     unsafe {
-        let from = &*(from as *const [[u8; R]; 4]);
+        let from: [&[u8; R]; 4] =
+            std::array::from_fn(|row| &*(from.offset(row as isize * stride) as *const [u8; R]));
         let to = &mut *(to as *mut [[u8; 4]; R]);
         for (ix, to) in to.iter_mut().enumerate() {
             *to = [from[0][ix], from[1][ix], from[2][ix], from[3][ix]];
         }
     }
+}
+
+/// Four rows of `R` items, one after the other, as `R` groups of four.
+unsafe fn interleave_plain<const R: usize>(from: *const u8, to: *mut u8) {
+    unsafe { interleave_rows::<R>(from, R as isize, to) }
 }
 
 impl MMMInputFormat for PackedI8K4 {
@@ -1401,9 +1456,9 @@ impl MMMInputFormat for PackedI8K4 {
     }
     fn from_plain(&self) -> Option<FromPlain> {
         let convert = match self.r {
-            8 => interleave_rows::<8>,
-            16 => interleave_rows::<16>,
-            32 => interleave_rows::<32>,
+            8 => interleave_plain::<8>,
+            16 => interleave_plain::<16>,
+            32 => interleave_plain::<32>,
             _ => return None,
         };
         Some(FromPlain { plain: PackedFormat::new(i8::datum_type(), self.r, self.align), convert })
@@ -2565,6 +2620,23 @@ mod test {
             assert!(!packing_has_enough_work(1, usize::MAX, threads));
         }
         assert!(!packing_has_enough_work(1001, usize::MAX, 1));
+    }
+
+    #[cfg(feature = "multithread-mm")]
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn i8k4_packs_alike_on_any_number_of_threads() {
+        use crate::multithread::{Executor, multithread_tract_scope};
+        let items: Vec<i8> = (0..1027 * 1030usize).map(|i| (i * 7919 % 251) as u8 as i8).collect();
+        let t = Tensor::from_shape(&[1027, 1030], &items).unwrap();
+        for (k_axis, mn_axis) in [(0, 1), (1, 0)] {
+            let pack = || {
+                let packed = super::PackedI8K4::new(16).pack_view(&t.view(), k_axis, mn_axis);
+                let packed = packed.unwrap();
+                packed.downcast_ref::<super::EagerPackedInput>().unwrap().packed.clone()
+            };
+            assert_eq!(pack(), multithread_tract_scope(Executor::multithread(4), pack));
+        }
     }
 
     #[cfg(feature = "multithread-mm")]
