@@ -1,6 +1,7 @@
 use num_traits::Zero;
 
 use crate::buffer_cache;
+use crate::region::{self, Region};
 use crate::{TractError, TractResult};
 use std::alloc::*;
 use std::collections::VecDeque;
@@ -8,7 +9,7 @@ use std::fmt::Display;
 use std::hash::Hash;
 use std::ptr::NonNull;
 use std::ptr::null_mut;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 crate::declare_knob!(
     global TRACT_BLOB_CACHE_BYTES,
@@ -83,11 +84,12 @@ unsafe fn release(data: *mut u8, layout: Layout) {
     }
 }
 
-#[derive(Eq)]
 pub struct Blob {
     layout: std::alloc::Layout,
     block: usize,
     data: *mut u8,
+    /// Where the data is, if it is not a block of its own.
+    region: Option<Arc<Region>>,
 }
 
 impl Default for Blob {
@@ -107,11 +109,11 @@ impl Clone for Blob {
 impl Drop for Blob {
     #[inline]
     fn drop(&mut self) {
-        if let Some(data) = NonNull::new(self.data) {
-            unsafe { free_block(data, self.block_layout()) }
-        }
+        self.free();
     }
 }
+
+impl Eq for Blob {}
 
 impl PartialEq for Blob {
     #[inline]
@@ -137,9 +139,7 @@ impl Blob {
     #[inline]
     pub unsafe fn ensure_size_and_align(&mut self, size: usize, align: usize) {
         if size > self.layout.size() || align > self.layout.align() {
-            if let Some(data) = NonNull::new(self.data) {
-                unsafe { free_block(data, self.block_layout()) };
-            }
+            self.free();
             self.layout = unsafe { Layout::from_size_align_unchecked(size, align) };
             (self.data, self.block) = unsafe { allocate_block(self.layout) };
             assert!(!self.data.is_null());
@@ -153,7 +153,38 @@ impl Blob {
             (data, block) = unsafe { allocate_block(layout) };
             assert!(!data.is_null(), "failed to allocate {layout:?}");
         }
-        Blob { layout, block, data }
+        Blob { layout, block, data, region: None }
+    }
+
+    #[inline]
+    fn free(&mut self) {
+        // The region goes with the last blob in it.
+        if self.region.take().is_none()
+            && let Some(data) = NonNull::new(self.data)
+        {
+            unsafe { free_block(data, self.block_layout()) }
+        }
+    }
+
+    /// A blob for the weights of a model, which are read again and again as long as it lives. Many
+    /// of them share the same memory: see `TRACT_HUGE_PAGES`. The bytes are not initialized.
+    pub unsafe fn for_weights(layout: Layout) -> Blob {
+        unsafe { Self::in_region(layout, region::allocate(layout)) }
+    }
+
+    /// A blob for weights as a file has them, about to be packed: its memory goes back to the
+    /// system as soon as it is dropped, for the packed ones. The bytes are not initialized.
+    pub unsafe fn for_raw_weights(layout: Layout) -> Blob {
+        unsafe { Self::in_region(layout, region::alone(layout)) }
+    }
+
+    unsafe fn in_region(layout: Layout, found: Option<(*mut u8, Arc<Region>)>) -> Blob {
+        match found {
+            Some((data, region)) => {
+                Blob { layout, block: layout.size(), data, region: Some(region) }
+            }
+            None => unsafe { Self::for_layout(layout) },
+        }
     }
 
     fn block_layout(&self) -> Layout {
@@ -253,3 +284,46 @@ impl TryFrom<&[u8]> for Blob {
 
 unsafe impl Send for Blob {}
 unsafe impl Sync for Blob {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn blob(len: usize, seed: usize) -> Blob {
+        Blob::from_bytes(&(0..len).map(|i| (i * 7 + seed) as u8).collect::<Vec<_>>()).unwrap()
+    }
+
+    fn weights(size: usize, seed: usize) -> Blob {
+        let layout = Layout::from_size_align(size, 128).unwrap();
+        let mut weights = match seed % 3 {
+            2 => unsafe { Blob::for_raw_weights(layout) },
+            _ => unsafe { Blob::for_weights(layout) },
+        };
+        weights.copy_from_slice(&blob(size, seed));
+        weights
+    }
+
+    #[test]
+    fn weights_do_not_overlap() {
+        let sizes = [0, 100, 70_000, 65_536, 3 << 20, 70 << 20, 100_001, 30 << 20, 40 << 20];
+        let kept: Vec<Blob> = sizes.iter().enumerate().map(|(i, n)| weights(*n, i)).collect();
+        for (ix, (size, kept)) in sizes.iter().zip(&kept).enumerate() {
+            assert!(*kept == blob(*size, ix), "{size}");
+            assert!(kept.is_empty() || (kept.as_ptr() as usize).is_multiple_of(128));
+            assert_eq!(kept.region.is_some(), cfg!(target_os = "linux") && *size >= 65_536);
+        }
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_region_lives_as_long_as_its_last_blob() {
+        // Fills a region of its own: no other test puts anything there.
+        let mut kept = weights(66 << 20, 1);
+        let region = Arc::downgrade(kept.region.as_ref().unwrap());
+        let copy = kept.clone();
+        assert!(copy.region.is_none());
+        unsafe { kept.ensure_size_and_align(68 << 20, 128) };
+        assert!(kept.region.is_none() && region.upgrade().is_none());
+        assert!(copy == blob(66 << 20, 1));
+    }
+}

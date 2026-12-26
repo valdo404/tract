@@ -399,7 +399,8 @@ fn read_block_quant_value(r: &mut impl Read, header: &Header) -> TractResult<Ten
         bail!("Block-quant length overflows usize: {:?}", shape);
     };
     ensure!(expected_len == header.data_size_bytes as usize);
-    let mut blob = unsafe { Blob::new_for_size_and_align(expected_len, 128) };
+    let layout = std::alloc::Layout::from_size_align(expected_len, 128)?;
+    let mut blob = unsafe { Blob::for_raw_weights(layout) };
     blob.as_bytes_mut().fill(0);
     r.read_exact(&mut blob)?;
     if header.item_type == 0x2040 {

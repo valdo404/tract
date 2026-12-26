@@ -76,6 +76,7 @@ pub mod npy;
 #[cfg(feature = "npz")]
 pub mod npz;
 pub mod precision;
+mod region;
 mod scatter;
 mod tensor;
 pub mod ulp;

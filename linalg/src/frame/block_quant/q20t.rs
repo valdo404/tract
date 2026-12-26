@@ -285,7 +285,7 @@ impl<const QK: usize> BlockQuant for BaseQ2_0_T<QK> {
         let row_bytes = blocks_for_k * self.block_bytes();
         let panel_bytes = row_bytes * r;
         let mut blob =
-            unsafe { Blob::for_layout(Layout::from_size_align(panel_bytes * panels, 128)?) };
+            unsafe { Blob::for_weights(Layout::from_size_align(panel_bytes * panels, 128)?) };
         let mut writer = CrumbWriter::for_slice(&mut blob);
         let mut scales = vec![f16::zero(); r];
         for p in 0..panels {
