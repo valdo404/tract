@@ -261,7 +261,8 @@ pub mod test {
         }
     }
 
-    /// Neither side is plain: the rows read back from both have to be the same.
+    /// Neither side is plain: the rows read back from both have to be the same, but for what a
+    /// format of 8 bits rounds.
     fn test_packing_other(
         extractor: &PanelExtractor,
         blocks: usize,
@@ -292,7 +293,10 @@ pub mod test {
                 let (mut from, mut to) = (vec![0f32; k], vec![f32::NAN; k]);
                 packed.extract_at_mn_f32(panel * r + row, &mut from)?;
                 extracted.extract_at_mn_f32(row, &mut to)?;
-                assert_eq!(from, to);
+                let max = from.iter().fold(0f32, |max, x| max.max(x.abs()));
+                for (from, to) in from.iter().zip(&to) {
+                    assert!((from - to).abs() <= max / 250., "{from} {to}");
+                }
             }
         }
         Ok(())

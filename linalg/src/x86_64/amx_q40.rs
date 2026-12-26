@@ -1,17 +1,21 @@
 //! Q4_0 weights by activations in 8 bits, with the tiles of AMX.
 //!
 //! A group of four `k` of the weights, over 16 rows, is a row of a tile once its codes are bytes:
-//! a block of 32 `k` is a tile of 8 rows, which multiplies two tiles of 16 columns. Each block has
-//! scales of its own, so that the sums leave the tiles after each of them.
+//! 64 `k` are a tile, which multiplies two tiles of 16 columns.
+//!
+//! Taking sums out of the tiles and scaling them costs more than the products. Blocks of 32 `k` have
+//! scales of their own, so that the sums would leave after each: the codes of a chunk of 8 blocks
+//! are first put on one scale, in the 8 bits that they are widened to anyway. The kernels of
+//! [`super::q40_dot`] do the same, for a column to have the same sums among a few or among many.
 //!
 //! The weights are kept as [`super::q40_dot`] reads them, and a panel of them is widened once for
-//! all the columns it multiplies: widening costs as much as a product by 16 columns.
+//! all the columns it multiplies.
 
 use super::amx_int8_wide::Aligned;
-use super::q40_dot::codes;
+use super::q40_dot::{ChunkScale, on_one_scale};
 use crate::block_quant::q4_0_dot::{
-    BLOCK, F16, F32, GROUP, PackedQ8Activations, activation_block_bytes, weight_block_bytes,
-    with_weights,
+    BLOCK, CHUNK, COLUMNS_HEADER, F16, F32, GROUP, Layout, PIECE, PackedQ8Activations,
+    activation_chunks_bytes, weight_block_bytes, weight_chunks_bytes, with_weights,
 };
 use crate::block_quant::{PackedBlockQuantFormat, Q4_0};
 use crate::generic::mmm::apply;
@@ -31,22 +35,23 @@ const NR: usize = 32;
 const HALF: usize = NR / 2;
 /// Groups of four `k` in a block.
 const GROUPS: usize = BLOCK / GROUP;
-/// The scales of the rows, in f32, then the codes as signed bytes.
-const WIDE_BLOCK_BYTES: usize = MR * 4 + MR * BLOCK;
+/// Bytes of a tile.
+const TILE: usize = MR * PIECE;
 
-/// Q4_0 weights in panels of 16 rows, their codes as bytes between -8 and 7.
+/// Q4_0 weights in panels of 16 rows, their codes as bytes between -127 and 127: chunks laid out as
+/// those of the activations, with the groups of four `k` of all the rows side by side.
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
 pub struct PackedWideQ4_0;
 
 fn kept() -> PackedBlockQuantFormat {
-    PackedBlockQuantFormat::by_groups(&Q4_0, MR)
+    PackedBlockQuantFormat::by_chunks(&Q4_0, MR)
 }
 
 impl PackedWideQ4_0 {
     /// Every panel of `kept`, widened.
     fn widen(&self, kept: &EagerPackedInput) -> TractResult<EagerPackedInput> {
         let k = kept.k();
-        let panel_bytes = k / BLOCK * WIDE_BLOCK_BYTES;
+        let panel_bytes = weight_chunks_bytes(MR, k);
         let mut blob =
             unsafe { Blob::new_for_size_and_align(panel_bytes * kept.mn().div_ceil(MR), 128) };
         if panel_bytes > 0 {
@@ -65,12 +70,12 @@ impl PackedWideQ4_0 {
     fn row(data: &EagerPackedInput, mn: usize, mut write: impl FnMut(usize, f32)) {
         let panel = &data.packed[mn / MR * data.panel_bytes..][..data.panel_bytes];
         let row = mn % MR;
-        for (b, block) in panel.chunks_exact(WIDE_BLOCK_BYTES).enumerate() {
-            let scale = f32::from_le_bytes(block[row * 4..][..4].try_into().unwrap());
-            for k in 0..BLOCK {
-                let code = block[MR * 4 + k / GROUP * MR * GROUP + row * GROUP + k % GROUP];
-                write(b * BLOCK + k, code as i8 as f32 * scale);
-            }
+        for k in 0..data.k() {
+            let chunk = &panel[weight_chunks_bytes(MR, k / CHUNK * CHUNK)..];
+            let scale = f32::from_le_bytes(chunk[row * 4..][..4].try_into().unwrap());
+            let k_in = k % CHUNK;
+            let code = chunk[MR * 4 + k_in / GROUP * MR * GROUP + row * GROUP + k_in % GROUP];
+            write(k, code as i8 as f32 * scale);
         }
     }
 }
@@ -128,7 +133,7 @@ impl MMMInputFormat for PackedWideQ4_0 {
     }
 
     fn mem_size(&self, k: TDim, mn: TDim) -> TDim {
-        k.divceil(BLOCK) * mn.divceil(MR) * WIDE_BLOCK_BYTES
+        (k.clone().divceil(CHUNK) * MR * 4 + k.divceil(PIECE) * TILE) * mn.divceil(MR)
     }
 
     fn extract_at_mn_f16(
@@ -160,31 +165,36 @@ panel_extractor!(x86_64; widen_panel as q40_to_wide_q40(Box::new(kept()), Packed
 #[target_feature(enable = "avx512f,avx512bw,avx512vl")]
 unsafe fn widen_panel(input: *const u8, output: *mut u8, k: usize) {
     unsafe {
-        for block in 0..k / BLOCK {
-            let from = input.add(block * weight_block_bytes(MR));
-            let to = output.add(block * WIDE_BLOCK_BYTES);
-            let scales = _mm512_cvtph_ps(_mm256_loadu_si256(from as *const __m256i));
-            _mm512_storeu_ps(to as *mut f32, scales);
-            for g in 0..GROUPS {
-                let codes = codes(from.add(MR * 2 + g * MR * 2));
-                let codes = _mm512_sub_epi8(codes, _mm512_set1_epi8(8));
-                _mm512_storeu_si512(to.add(MR * 4 + g * 64) as *mut __m512i, codes);
+        for k0 in (0..k).step_by(CHUNK) {
+            let from = input.add(k0 / BLOCK * weight_block_bytes(MR));
+            let to = output.add(weight_chunks_bytes(MR, k0));
+            let blocks = CHUNK.min(k - k0) / BLOCK;
+            let scale = ChunkScale::new(from, blocks);
+            _mm512_storeu_ps(to as *mut f32, scale.rows);
+            let to = to.add(MR * 4) as *mut __m512i;
+            for b in 0..blocks {
+                let ratio = scale.ratio(b);
+                for g in b * GROUPS..(b + 1) * GROUPS {
+                    let codes = on_one_scale::<0>(from.add((blocks + g) * MR * 2), ratio);
+                    _mm512_storeu_si512(to.add(g), codes);
+                }
+            }
+            for g in blocks * GROUPS..(blocks * BLOCK).next_multiple_of(PIECE) / GROUP {
+                _mm512_storeu_si512(to.add(g), _mm512_setzero_si512());
             }
         }
     }
 }
 
-/// Tiles 0 and 1 for the sums, a row of 16 i32 for each column; 2 for the weights, 8 rows of 64
-/// bytes; 4 and 5 for the activations, a row of 32 bytes for each column.
+/// Tiles 0 and 1 for the sums, a row of 16 i32 for each column; 2 for the weights, 16 rows of 64
+/// bytes; 4 and 5 for the activations, a row of 64 bytes for each column.
 fn config(cols: usize) -> Aligned<[u8; 64]> {
     let mut config = [0u8; 64];
     config[0] = 1;
     let (first, second) = (cols.min(HALF), cols.saturating_sub(HALF));
-    for (tile, rows, bytes) in
-        [(0, first, 64), (1, second, 64), (2, GROUPS, 64), (4, first, BLOCK), (5, second, BLOCK)]
-    {
+    for (tile, rows) in [(0, first), (1, second), (2, PIECE / GROUP), (4, first), (5, second)] {
         if rows > 0 {
-            config[16 + 2 * tile] = bytes as u8;
+            config[16 + 2 * tile] = 64;
             config[48 + tile] = rows as u8;
         }
     }
@@ -194,7 +204,7 @@ fn config(cols: usize) -> Aligned<[u8; 64]> {
 /// The sums, column after column.
 type Columns = Aligned<[[f32; MR]; NR]>;
 
-/// Adds the sums of a block for the first `live` columns of a tile, times the scales of its rows
+/// Adds the sums of a chunk for the first `live` columns of a tile, times the scales of its rows
 /// and of its columns.
 #[inline]
 #[target_feature(enable = "avx512f")]
@@ -230,7 +240,7 @@ unsafe fn scale_in(
 /// Adds the products of the first `live` columns.
 #[inline]
 #[target_feature(enable = "avx512f")]
-unsafe fn add_blocks(pa: *const u8, pb: *const u8, blocks: usize, live: usize, ab: &mut Columns) {
+unsafe fn add_chunks(pa: *const u8, pb: *const u8, k: usize, live: usize, ab: &mut Columns) {
     unsafe {
         let mut acc = [[_mm512_setzero_ps(); HALF]; 2];
         for (acc, ab) in acc.as_flattened_mut().iter_mut().zip(&ab.0) {
@@ -240,33 +250,42 @@ unsafe fn add_blocks(pa: *const u8, pb: *const u8, blocks: usize, live: usize, a
         let (first, second) = (live.min(HALF), live.saturating_sub(HALF));
         let config = config(live);
         asm!("ldtilecfg [{}]", in(reg) &config, options(nostack, preserves_flags));
-        for block in 0..blocks {
-            let a = pa.add(block * WIDE_BLOCK_BYTES);
-            let b = pb.add(block * activation_block_bytes(NR));
-            let columns = b.add(NR * 8);
-            asm!(
-                "tilezero tmm0",
-                "tileloadd tmm2, [{a} + {row}]",
-                "tileloadd tmm4, [{b} + {column}]",
-                "tdpbssd tmm0, tmm4, tmm2",
-                a = in(reg) a.add(MR * 4), row = in(reg) 64usize,
-                b = in(reg) columns, column = in(reg) BLOCK,
-                options(nostack, preserves_flags)
-            );
+        for k0 in (0..k).step_by(CHUNK) {
+            let a = pa.add(weight_chunks_bytes(MR, k0));
+            let b = pb.add(activation_chunks_bytes(NR, COLUMNS_HEADER, k0));
+            asm!("tilezero tmm0", options(nostack, nomem, preserves_flags));
+            if second > 0 {
+                asm!("tilezero tmm1", options(nostack, nomem, preserves_flags));
+            }
+            for piece in 0..CHUNK.min(k - k0).div_ceil(PIECE) {
+                let columns = b.add(NR * COLUMNS_HEADER + piece * 2 * TILE);
+                asm!(
+                    "tileloadd tmm2, [{a} + {stride}]",
+                    "tileloadd tmm4, [{b} + {stride}]",
+                    "tdpbssd tmm0, tmm4, tmm2",
+                    a = in(reg) a.add(MR * 4 + piece * TILE),
+                    b = in(reg) columns, stride = in(reg) 64usize,
+                    options(nostack, preserves_flags)
+                );
+                if second > 0 {
+                    asm!(
+                        "tileloadd tmm5, [{b} + {stride}]",
+                        "tdpbssd tmm1, tmm5, tmm2",
+                        b = in(reg) columns.add(TILE), stride = in(reg) 64usize,
+                        options(nostack, preserves_flags)
+                    );
+                }
+            }
             if second > 0 {
                 asm!(
-                    "tilezero tmm1",
-                    "tileloadd tmm5, [{b} + {column}]",
-                    "tdpbssd tmm1, tmm5, tmm2",
-                    "tilestored [{sums} + {row}], tmm1",
-                    b = in(reg) columns.add(HALF * BLOCK), column = in(reg) BLOCK,
-                    sums = in(reg) sums[1].0.as_mut_ptr(), row = in(reg) 64usize,
+                    "tilestored [{sums} + {stride}], tmm1",
+                    sums = in(reg) sums[1].0.as_mut_ptr(), stride = in(reg) 64usize,
                     options(nostack, preserves_flags)
                 );
             }
             asm!(
-                "tilestored [{sums} + {row}], tmm0",
-                sums = in(reg) sums[0].0.as_mut_ptr(), row = in(reg) 64usize,
+                "tilestored [{sums} + {stride}], tmm0",
+                sums = in(reg) sums[0].0.as_mut_ptr(), stride = in(reg) 64usize,
                 options(nostack, preserves_flags)
             );
             let rows = _mm512_loadu_ps(a as *const f32);
@@ -334,7 +353,7 @@ unsafe fn kernel_16x32(mut op: *const FusedKerSpec<f32>) -> isize {
                         0 => NR,
                         live => live,
                     };
-                    add_blocks(*pa, *pb, k.div_ceil(BLOCK), live, &mut ab);
+                    add_chunks(*pa, *pb, *k, live, &mut ab);
                 }
                 FusedKerSpec::AddMatMul { k, pa, pb, packing } => {
                     let (k, pa, pb, packing) = (*k, *pa, *pb, packing & 0xffff);
@@ -357,11 +376,66 @@ unsafe fn kernel_16x32(mut op: *const FusedKerSpec<f32>) -> isize {
 
 // Above its VNNI counterparts.
 MMMRustKernel!(x86_64; kernel_16x32 => avx512amx_mmm_q40_16x32<f32>(16, 32) isa(X86_64Avx512f, X86_64AmxInt8)
-    packing[1] = q40f32 => |k| with_weights(k, PackedWideQ4_0, PackedQ8Activations::by_columns(f32::datum_type(), 32));
-    packing[2] = q40f16 => |k| with_weights(k, PackedWideQ4_0, PackedQ8Activations::by_columns(f16::datum_type(), 32));
+    packing[1] = q40f32 => |k| with_weights(k, PackedWideQ4_0, PackedQ8Activations::new(f32::datum_type(), 32, Layout::ChunksByColumns));
+    packing[2] = q40f16 => |k| with_weights(k, PackedWideQ4_0, PackedQ8Activations::new(f16::datum_type(), 32, Layout::ChunksByColumns));
     boost(|| 2000)
     store(f16)
     live_cols(true)
 );
 
-const _: () = assert!(F32 == 1 && F16 == 2);
+const _: () = assert!(F32 == 1 && F16 == 2 && MR * GROUP == 64 && CHUNK % PIECE == 0);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::frame::mmm::tests::packed_packed::PackedPackedProblem;
+    use crate::mmm::{DynKernel, MatMatMulKer};
+    use crate::x86_64::q40_dot::{avx512vnni_mmm_q40_16x1, avx512vnni_mmm_q40_16x8};
+
+    /// A last chunk that is not whole, with values far smaller than those before: what is left of
+    /// these must weigh neither on its scales nor on its sums.
+    #[test]
+    fn short_chunks_have_scales_of_their_own() -> TractResult<()> {
+        for k in [CHUNK + BLOCK, 2 * CHUNK + 3 * BLOCK] {
+            let value = |k: usize, ix: usize| {
+                let x = ((k * 7 + ix * 5) % 17) as f32 - 8.;
+                if k < CHUNK { x } else { x / 100. }
+            };
+            let a: Vec<f32> = (0..MR * k).map(|ix| value(ix % k, ix / k)).collect();
+            // Nothing from the large values, for the small ones to be all there is in the sums.
+            let a = a.into_iter().enumerate();
+            let a: Vec<f32> = a.map(|(ix, a)| if ix % k < CHUNK { 0. } else { a }).collect();
+            let b: Vec<f32> = (0..NR * k).map(|ix| value(ix / NR, ix % NR)).collect();
+            for packing in [F32, F16] {
+                PackedPackedProblem::kernel(&*avx512amx_mmm_q40_16x32, packing, &*a, &*b)
+                    .check()?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The text a model writes must not depend on how many tokens go through it together.
+    #[test]
+    fn columns_are_the_same_among_any_number() -> TractResult<()> {
+        fn columns<const NR: usize>(ker: &DynKernel<MR, NR, f32>) -> TractResult<Vec<f32>> {
+            let k = 2 * CHUNK + 5 * BLOCK;
+            let value = |k: usize, ix: usize| ((k * 7919 + ix * 104_729) % 1009) as f32 / 61. - 8.;
+            let a: Vec<f32> = (0..MR * k).map(|ix| value(ix % k, ix / k)).collect();
+            // The first column, everywhere.
+            let b: Vec<f32> = (0..NR * k).map(|ix| value(ix / NR, 99)).collect();
+            let found = PackedPackedProblem::kernel(ker, F32, a, b).run()?;
+            Ok(found.try_as_plain_ram()?.as_slice::<f32>()?.to_vec())
+        }
+        if !avx512amx_mmm_q40_16x32.runnable() {
+            return Ok(());
+        }
+        let one = columns(&avx512vnni_mmm_q40_16x1)?;
+        for (ix, x) in columns(&avx512vnni_mmm_q40_16x8)?.iter().enumerate() {
+            assert_eq!(*x, one[ix / 8]);
+        }
+        for (ix, x) in columns(&avx512amx_mmm_q40_16x32)?.iter().enumerate() {
+            assert_eq!(*x, one[ix / NR]);
+        }
+        Ok(())
+    }
+}
