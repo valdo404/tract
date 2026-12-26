@@ -2,6 +2,8 @@ use crate::LADatum;
 
 #[cfg(test)]
 mod dequantize;
+#[cfg(test)]
+mod extracted;
 #[macro_use]
 pub mod fuse;
 #[macro_use]
