@@ -11,7 +11,6 @@
 //! property of the platform, never of a kernel. A [`Suitable`] is one way to compute
 //! the matmul that fits the query — kernel, packing, extractor.
 
-use tract_data::dyn_eq::DynEq;
 use tract_data::itertools::Itertools;
 use tract_data::prelude::{DatumType, TVec, tvec};
 
@@ -192,11 +191,11 @@ impl MmmDispatch {
             .map(|p| &*p.0)
             .flat_map(move |p| {
                 let mut packs: Vec<&dyn MMMInputFormat> = vec![];
-                if p.precursor() == weight_type {
+                if p.precursor() == weight_type && !p.on_the_fly() {
                     packs.push(p)
                 };
                 for pe in &self.panel_extractors {
-                    if pe.from.precursor() == weight_type && pe.to.dyn_eq(p) {
+                    if pe.from.precursor() == weight_type && (*pe.to).dyn_eq(p) {
                         packs.push(&*pe.from);
                     }
                 }
@@ -228,16 +227,15 @@ impl MmmDispatch {
                 b.precursor().as_dt().is_some_and(|dt| dt == query.activation.unquantized())
             })
             .filter_map(|(mmm, ix, (a, _))| {
-                if a.precursor() == query.weight {
+                if a.precursor() == query.weight && !a.on_the_fly() {
                     Some((mmm.clone(), ix, None))
                 } else if query.allow_extractor {
                     self.panel_extractors
                         .iter()
                         .find(|pe| {
                             pe.from.precursor() == query.weight
-                                && (pe.to.dt == DatumType::F32
-                                    || pe.to.dt == query.activation.unquantized())
-                                && pe.to.dyn_eq(&**a)
+                                && pe.precise_enough(query.activation)
+                                && (*pe.to).dyn_eq(&**a)
                         })
                         .map(|pe| (mmm.clone(), ix, Some(pe.clone())))
                 } else {
@@ -414,11 +412,41 @@ mod tests {
                     for (mmm, _, pe) in dispatch.suitable(&query) {
                         let Some(pe) = pe else { continue };
                         assert!(
-                            pe.to.dt == f32::datum_type() || pe.to.dt == activation,
+                            pe.precise_enough(activation),
                             "{isa:?}: {pe} feeds {} for {bq} with {activation:?} activations",
                             mmm.name()
                         );
                     }
+                }
+            }
+        }
+    }
+
+    /// Weights are packed in the format of a kernel that comes without an extractor.
+    #[test]
+    fn weights_are_not_kept_in_a_format_made_on_the_fly() {
+        for isa in crate::isa::IsaSet::every_ladder() {
+            let dispatch = crate::MmmDispatch::for_isa(isa);
+            for mmm in dispatch.runnable() {
+                for (ix, (a, b)) in mmm.packings().iter().enumerate().filter(|p| p.1.0.on_the_fly())
+                {
+                    let weight = a.precursor();
+                    assert!(dispatch.all_possible_packing(weight.clone()).all(|p| !p.on_the_fly()));
+                    let query = Query {
+                        weight,
+                        activation: b.precursor().as_dt().unwrap(),
+                        accumulators: tvec!(mmm.internal_type()),
+                        store: None,
+                        allow_extractor: true,
+                        m: None,
+                        k: None,
+                        n: None,
+                    };
+                    let scope =
+                        tract_data::knobs::KnobScope::for_prepare([("TRACT_Q40_INT8", "true")]);
+                    let suitable = scope.unwrap().enter(|| dispatch.suitable(&query));
+                    let found = suitable.iter().filter(|s| s.0.name() == mmm.name() && s.1 == ix);
+                    assert_eq!(found.map(|s| s.2.is_some()).collect::<Vec<_>>(), [true], "{mmm:?}");
                 }
             }
         }

@@ -21,7 +21,7 @@ pub enum PanelExtractKernel {
 pub struct PanelExtractor {
     pub name: String,
     pub from: Box<dyn MMMInputFormat>,
-    pub to: PackedFormat,
+    pub to: Box<dyn MMMInputFormat>,
     pub kernel: PanelExtractKernel,
     /// False when this build did not compile the extractor's body, its arch not being the one
     /// it was written for. The struct still exists, so it stays enumerable, but it is never
@@ -46,7 +46,7 @@ impl Display for PanelExtractor {
 
 impl PartialEq for PanelExtractor {
     fn eq(&self, other: &Self) -> bool {
-        self.name == other.name && *self.from == *other.from && self.to == other.to
+        self.name == other.name && *self.from == *other.from && *self.to == *other.to
     }
 }
 impl Eq for PanelExtractor {}
@@ -54,6 +54,23 @@ impl Eq for PanelExtractor {}
 impl PanelExtractor {
     pub fn runnable(&self) -> bool {
         self.built && self.isa.satisfied_by(crate::isa::native())
+    }
+
+    /// Whether the panels are as precise as asked of weights that multiply `activation`: f16 ones
+    /// round the weights of a product in f32.
+    pub fn precise_enough(&self, activation: DatumType) -> bool {
+        self.to
+            .downcast_ref::<PackedFormat>()
+            .is_none_or(|to| to.dt == DatumType::F32 || to.dt == activation.unquantized())
+    }
+
+    /// Room for one `to` panel of `k` values.
+    fn panel_layout(&self, k: usize) -> std::alloc::Layout {
+        if let Some(to) = self.to.downcast_ref::<PackedFormat>() {
+            return to.single_panel_layout(k, to.dt.size_of());
+        }
+        let size = self.to.mem_size(k.to_dim(), self.to.r().to_dim()).to_usize().unwrap();
+        std::alloc::Layout::from_size_align(size, 128).unwrap()
     }
 
     /// Writes panel `panel` of `data`, packed in `from`, into `scratch` as one `to` panel.
@@ -76,7 +93,11 @@ impl PanelExtractor {
                     .from
                     .downcast_ref::<PackedBlockQuantFormat>()
                     .context("block-quant extractor from a non block-quant format")?;
-                unsafe { from.bq.extract_packed_panel(data, &self.to, panel, scratch)? };
+                let to = self
+                    .to
+                    .downcast_ref::<PackedFormat>()
+                    .context("block-quant extractor to a non plain format")?;
+                unsafe { from.bq.extract_packed_panel(data, to, panel, scratch)? };
             }
         }
         Ok(())
@@ -91,7 +112,7 @@ pub struct PanelExtractInput {
 
 impl MMMInputValue for PanelExtractInput {
     fn scratch_panel_buffer_layout(&self) -> Option<std::alloc::Layout> {
-        Some(self.format.to.single_panel_layout(self.data.k(), self.format.to.dt.size_of()))
+        Some(self.format.panel_layout(self.data.k()))
     }
     fn panel_bytes(&self, i: usize, buffer: Option<*mut u8>) -> TractResult<*const u8> {
         let scratch = buffer.unwrap();
@@ -105,7 +126,7 @@ impl MMMInputValue for PanelExtractInput {
         self.data.k()
     }
     fn format(&self) -> &dyn MMMInputFormat {
-        &self.format.to
+        &*self.format.to
     }
     fn exotic_fact(&self) -> &dyn ExoticFact {
         self.data.exotic_fact()
@@ -157,7 +178,7 @@ macro_rules! panel_extractor {
                     $crate::mmm::PanelExtractor {
                         name: stringify!($id).to_string(),
                         from,
-                        to,
+                        to: Box::new(to),
                         kernel: $crate::mmm::PanelExtractKernel::Native($func),
                         built: cfg!($built),
                         isa: $crate::isa::IsaReq::ANY
@@ -227,25 +248,65 @@ pub mod test {
             return Ok(());
         }
         assert!(extractor.from.r() == extractor.to.r());
-        assert!(extractor.to.dt == f32::datum_type() || extractor.to.dt == f16::datum_type());
+        let Some(to) = extractor.to.downcast_ref::<PackedFormat>() else {
+            return test_packing_other(extractor, blocks, panels);
+        };
+        assert!(to.dt == f32::datum_type() || to.dt == f16::datum_type());
         if let Some(from) = extractor.from.downcast_ref::<PackedBlockQuantFormat>() {
-            test_packing_bq(extractor, from, blocks, panels)
+            test_packing_bq(extractor, from, to, blocks, panels)
         } else if let Some(from) = extractor.from.downcast_ref() {
-            test_packing_plain(extractor, from, blocks, panels)
+            test_packing_plain(extractor, from, to, blocks, panels)
         } else {
             todo!()
         }
     }
 
+    /// Neither side is plain: the rows read back from both have to be the same.
+    fn test_packing_other(
+        extractor: &PanelExtractor,
+        blocks: usize,
+        panels: usize,
+    ) -> TractResult<()> {
+        let (r, k) = (extractor.from.r(), extractor.from.k_alignment().max(32) * blocks);
+        let weights =
+            Array2::from_shape_fn((r * panels, k), |(m, k)| ((m * 31 + k * 17) % 20) as f32 - 10.)
+                .into_tensor();
+        let packed = extractor.from.prepare_one(&weights, 1, 0)?;
+        let packed = packed.downcast_ref::<EagerPackedInput>().unwrap();
+        let layout = extractor.panel_layout(k);
+        for panel in 0..panels {
+            let mut blob = unsafe { Blob::for_layout(layout) };
+            unsafe { extractor.extract(packed, panel, blob.as_mut_ptr())? };
+            let extracted = EagerPackedInput {
+                fact: crate::mmm::PackedExoticFact {
+                    format: extractor.to.clone(),
+                    mn: r.to_dim(),
+                    k,
+                },
+                packed: blob.into(),
+                panel_bytes: layout.size(),
+                mn: r,
+            };
+            // Packed weights with no `k` have no row either.
+            for row in 0..r.min(packed.mn()) {
+                let (mut from, mut to) = (vec![0f32; k], vec![f32::NAN; k]);
+                packed.extract_at_mn_f32(panel * r + row, &mut from)?;
+                extracted.extract_at_mn_f32(row, &mut to)?;
+                assert_eq!(from, to);
+            }
+        }
+        Ok(())
+    }
+
     pub fn test_packing_plain(
         extractor: &PanelExtractor,
         from: &PackedFormat,
+        to: &PackedFormat,
         blocks: usize,
         panels: usize,
     ) -> TractResult<()> {
         let m = from.r * panels;
         let k = 8 * blocks; // 8 is arbitrary
-        let to = &extractor.to;
         let weights_orig =
             Array2::from_shape_fn((m, k), |(m, k)| ((m * 31 + k * 17) % 20) as f32 - 10.)
                 .into_tensor()
@@ -274,12 +335,12 @@ pub mod test {
     pub fn test_packing_bq(
         extractor: &PanelExtractor,
         from: &PackedBlockQuantFormat,
+        to: &PackedFormat,
         blocks: usize,
         panels: usize,
     ) -> TractResult<()> {
         let m = from.r * panels;
         let k = from.bq.block_len() * blocks;
-        let to = &extractor.to;
         let weights_orig =
             Array2::from_shape_fn((m, k), |(m, k)| ((m * 31 + k * 17) % 20) as f32 - 10.)
                 .into_tensor()

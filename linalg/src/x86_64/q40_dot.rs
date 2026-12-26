@@ -9,7 +9,7 @@ use std::arch::x86_64::*;
 /// The codes of 16 rows by 4 values of `k`, in the order of the rows.
 #[inline]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl")]
-unsafe fn codes(pa: *const u8) -> __m512i {
+pub(super) unsafe fn codes(pa: *const u8) -> __m512i {
     unsafe {
         let bytes = _mm256_loadu_si256(pa as *const __m256i);
         let both =
