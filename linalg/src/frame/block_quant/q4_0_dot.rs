@@ -118,8 +118,10 @@ pub const fn activation_block_bytes(r: usize) -> usize {
 /// on one scale first: that of the largest, in 8 bits. This rounds 16 times finer than the 4 bits.
 /// The activations of a chunk have one scale too.
 pub const CHUNK: usize = 256;
-/// Values of `k` of a column that stay in one piece in the layout by columns.
+/// Values of `k` in a tile of AMX: those of a chunk are padded to a multiple of it.
 pub const PIECE: usize = 64;
+/// Columns in a tile of AMX.
+pub const COLS: usize = 16;
 
 /// Bytes of the first `k` of `r` rows of weights in 8 bits by chunks: the scales in f32, then the
 /// codes.
@@ -310,9 +312,11 @@ unsafe fn pack_chunks<T: Activation>(
                     (dst as *mut f32).add(col).write(scale);
                     let quant = &quant[..count.next_multiple_of(PIECE)];
                     if format.layout == Layout::ChunksByColumns {
+                        // Those of 16 columns come together, a tile after another.
+                        let first = col / COLS * COLS * quant.len() / PIECE;
                         let pieces = dst.add(r * header) as *mut [i8; PIECE];
                         for (ix, piece) in quant.as_chunks::<PIECE>().0.iter().enumerate() {
-                            pieces.add(ix * r + col).write(*piece);
+                            pieces.add(first + ix * COLS + col % COLS).write(*piece);
                         }
                     } else {
                         let sum: i32 = quant.iter().map(|q| *q as i32).sum();
@@ -350,8 +354,8 @@ unsafe fn pack_activations_avx2<T: Activation>(
     unsafe { pack_activations(src, format, panels, dst) }
 }
 
-/// How [`PackedQ8Activations`] go: groups of four `k` of all the columns side by side, or pieces of
-/// a column.
+/// How [`PackedQ8Activations`] go: groups of four `k` of all the columns side by side, or the
+/// values of a chunk of 16 columns, in tiles, after those of 16 others.
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 pub enum Layout {
     BlocksByGroups,
