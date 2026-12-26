@@ -19,8 +19,8 @@ fn row_bytes(bq: &dyn BlockQuant, k: usize) -> usize {
 }
 
 /// The block-quant formats packed in ggml block order by this module.
-pub fn ggml_formats() -> [&'static dyn BlockQuant; 5] {
-    [&Q8_0, &Q4_K, &Q5_K, &Q6_K, &IQ2_S]
+pub fn ggml_formats() -> [&'static dyn BlockQuant; 6] {
+    [&Q8_0, &Q4_1, &Q4_K, &Q5_K, &Q6_K, &IQ2_S]
 }
 
 /// One portable extractor per ggml format onto every packing a native f32 or f16 kernel in
@@ -391,6 +391,11 @@ mod tests {
     #[test]
     fn q5_k_zipped_pack_then_extract() -> TractResult<()> {
         pack_then_extract_with(&Q5_K, 37, 32, 16)
+    }
+
+    #[test]
+    fn q4_1_pack_then_extract() -> TractResult<()> {
+        pack_then_extract(&Q4_1)
     }
 
     #[test]
