@@ -5,6 +5,15 @@ mod attend;
 
 use attend::{Head, Sight, attend};
 
+/// Queries that follow each other, and what they read: arrays as
+/// [`FlashSdpaOp::flash_attention_gqa`] takes them.
+pub struct Part<'a> {
+    pub queries: usize,
+    pub keys: ArrayView4<'a, f32>,
+    pub values: ArrayView4<'a, f32>,
+    pub mask: Option<ArrayView4<'a, f32>>,
+}
+
 /// Tract operator wrapper.
 #[derive(Clone, Debug, PartialEq)]
 pub struct FlashSdpaOp {
@@ -175,9 +184,15 @@ impl FlashSdpaOp {
         v: ArrayView4<f32>,
         mask: Option<ArrayView4<f32>>,
     ) -> Array4<f32> {
+        let queries = q.shape()[2];
+        self.attend_parts(q, &[Part { queries, keys: k, values: v, mask }])
+    }
+
+    /// The same, for queries that do not all read the same keys and values: consecutive ones
+    /// share a part.
+    pub fn attend_parts(&self, q: ArrayView4<f32>, parts: &[Part]) -> Array4<f32> {
         let (batch_size, num_q_heads, q_len, head_dim) = q.dim();
-        let (_, num_kv_heads, kv_len, _) = k.dim();
-        let group_size = num_q_heads / num_kv_heads;
+        assert_eq!(parts.iter().map(|part| part.queries).sum::<usize>(), q_len);
         let scale = self.scale.unwrap_or((head_dim as f32).recip().sqrt());
 
         let mut out = Array4::<f32>::zeros((batch_size, num_q_heads, q_len, head_dim));
@@ -187,43 +202,56 @@ impl FlashSdpaOp {
         }
         // Heads only share what they read. The keys, then the values, are what takes time to go
         // through.
-        let work = 2 * batch_size * num_q_heads * q_len * kv_len * head_dim;
+        let read = parts.iter().map(|part| part.queries * part.keys.shape()[2]).sum::<usize>();
+        let work = 2 * batch_size * num_q_heads * read * head_dim;
         let heads = out.as_slice_mut().unwrap();
         let run = |first: usize, heads: &mut [f32]| {
-            for (ix, out) in heads.chunks_exact_mut(head_len).enumerate() {
+            for (ix, mut out) in heads.chunks_exact_mut(head_len).enumerate() {
                 let (b, qh) = ((first + ix) / num_q_heads, (first + ix) % num_q_heads);
                 let queries = q.slice(s!(b, qh, .., ..));
-                let keys = k.slice(s!(b, qh / group_size, .., ..));
-                let values = v.slice(s!(b, qh / group_size, .., ..));
-                let mask = mask.as_ref().map(|m| {
-                    m.slice(s!(b.min(m.shape()[0] - 1), qh.min(m.shape()[1] - 1), .., ..))
-                });
                 // Nothing to copy unless a caller has them in another order.
-                let (queries, keys, values) = (
-                    queries.as_standard_layout(),
-                    keys.as_standard_layout(),
-                    values.as_standard_layout(),
-                );
-                let mask = mask.as_ref().map(|m| m.as_standard_layout());
-                let sight = match &mask {
-                    Some(mask) => Sight::Mask(mask.as_slice().unwrap()),
-                    None if self.causal => Sight::UpTo(kv_len as isize - q_len as isize + 1),
-                    None => Sight::All,
-                };
-                let head = Head {
-                    keys: keys.as_slice().unwrap(),
-                    values: values.as_slice().unwrap(),
-                    dim: head_dim,
-                    len: kv_len,
-                    scale,
-                };
-                attend(&head, queries.as_slice().unwrap(), &sight, out);
+                let queries = queries.as_standard_layout();
+                let mut queries = queries.as_slice().unwrap();
+                for part in parts {
+                    let (own, others) = queries.split_at(part.queries * head_dim);
+                    let (to, rest) = out.split_at_mut(part.queries * head_dim);
+                    self.attend_head(part, b, (qh, num_q_heads), own, scale, to);
+                    (queries, out) = (others, rest);
+                }
             }
             Ok(())
         };
         tract_core::tract_linalg::multithread::par_chunks_mut(heads, head_len, work, run)
             .expect("no head fails");
         out
+    }
+
+    fn attend_head(
+        &self,
+        part: &Part,
+        batch: usize,
+        (head, heads): (usize, usize),
+        queries: &[f32],
+        scale: f32,
+        out: &mut [f32],
+    ) {
+        let (_, kv_heads, len, dim) = part.keys.dim();
+        let kv_head = head / (heads / kv_heads);
+        let keys = part.keys.slice(s!(batch, kv_head, .., ..));
+        let values = part.values.slice(s!(batch, kv_head, .., ..));
+        let (keys, values) = (keys.as_standard_layout(), values.as_standard_layout());
+        let mask = part
+            .mask
+            .as_ref()
+            .map(|m| m.slice(s!(batch.min(m.shape()[0] - 1), head.min(m.shape()[1] - 1), .., ..)));
+        let mask = mask.as_ref().map(|m| m.as_standard_layout());
+        let sight = match &mask {
+            Some(mask) => Sight::Mask(mask.as_slice().unwrap()),
+            None if self.causal => Sight::UpTo(len as isize - part.queries as isize + 1),
+            None => Sight::All,
+        };
+        let (keys, values) = (keys.as_slice().unwrap(), values.as_slice().unwrap());
+        attend(&Head { keys, values, dim, len, scale }, queries, &sight, out);
     }
 }
 

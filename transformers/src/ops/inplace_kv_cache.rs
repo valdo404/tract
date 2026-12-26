@@ -18,7 +18,7 @@ use tract_nnef::internal::*;
 use tract_nnef::tract_ndarray::{Array4, Ix4};
 
 use crate::ops::dyn_kv_cache::{DynKeyValueCache, DynKeyValueCacheState};
-use crate::ops::flash_sdpa::FlashSdpaOp;
+use crate::ops::flash_sdpa::{FlashSdpaOp, Part};
 use crate::ops::sdpa::Sdpa;
 
 /// Geometric-growth in-place cache along `axis`.
@@ -51,7 +51,13 @@ impl InPlaceKvCache {
 
     /// Append `input` along `axis`, in place. O(input) amortized.
     pub fn push(&mut self, input: &Tensor) -> TractResult<()> {
-        let new = input.shape()[self.axis];
+        self.push_range(input, 0..input.shape()[self.axis])
+    }
+
+    /// Append the positions of `range` of `input`.
+    pub fn push_range(&mut self, input: &Tensor, range: std::ops::Range<usize>) -> TractResult<()> {
+        ensure!(range.start <= range.end && range.end <= input.shape()[self.axis]);
+        let new = range.len();
         if new == 0 {
             return Ok(());
         }
@@ -59,20 +65,20 @@ impl InPlaceKvCache {
             None => {
                 // Seed with the first chunk (capacity = its length); subsequent
                 // pushes grow geometrically from here.
-                self.buffer = Some(input.clone());
+                self.buffer = Some(input.slice(self.axis, range.start, range.end)?);
                 self.len = new;
             }
             Some(mut buf) => {
                 ensure!(buf.rank() == input.rank(), "rank mismatch in kv-cache push");
                 let cap = buf.shape()[self.axis];
                 if self.len + new <= cap {
-                    buf.assign_slice(self.len..self.len + new, input, 0..new, self.axis)?;
+                    buf.assign_slice(self.len..self.len + new, input, range, self.axis)?;
                     self.len += new;
                     self.buffer = Some(buf);
                 } else {
                     let new_cap = (cap * 2).max(self.len + new);
                     let mut grown = grow(&buf, self.len, new_cap, self.axis)?;
-                    grown.assign_slice(self.len..self.len + new, input, 0..new, self.axis)?;
+                    grown.assign_slice(self.len..self.len + new, input, range, self.axis)?;
                     self.len += new;
                     self.reallocs += 1;
                     self.buffer = Some(grown);
@@ -180,8 +186,7 @@ impl EvalOp for InPlaceKvSdpa {
             axis: self.axis,
             causal: self.causal,
             scale: self.scale,
-            k: InPlaceKvCache::new(self.axis),
-            v: InPlaceKvCache::new(self.axis),
+            sequences: vec![KeysValues::new(self.axis)],
         })))
     }
 }
@@ -198,6 +203,16 @@ impl TypedOp for InPlaceKvSdpa {
     as_op!();
 }
 
+/// Whose the positions of a turn are, for a turn that takes several sequences on: which sequence
+/// goes on, by how many positions, in the order of the sequence axis. The weights see one row of
+/// tokens; only here do they belong to someone. To install in [`TurnState::shared`]: without it,
+/// they are all of the sequence 0.
+///
+/// The model has to be told the positions, which no longer follow each other, and to have no mask
+/// but the causal one of the op.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Sequences(pub Vec<(usize, usize)>);
+
 #[derive(Clone, Debug)]
 pub struct InPlaceKvSdpaState {
     name: String,
@@ -205,13 +220,33 @@ pub struct InPlaceKvSdpaState {
     axis: usize,
     causal: bool,
     scale: Option<f32>,
+    sequences: Vec<KeysValues>,
+}
+
+impl InPlaceKvSdpaState {
+    /// What is held of a sequence, nothing at first.
+    pub fn sequence(&mut self, ix: usize) -> &mut KeysValues {
+        if self.sequences.len() <= ix {
+            self.sequences.resize_with(ix + 1, || KeysValues::new(self.axis));
+        }
+        &mut self.sequences[ix]
+    }
+}
+
+/// The keys and the values of a sequence.
+#[derive(Clone, Debug)]
+pub struct KeysValues {
     k: InPlaceKvCache,
     v: InPlaceKvCache,
 }
 
 /// What a caller that shares the start of a sequence between several needs: to take positions out
 /// of a cache, to put them in another, and to go back.
-impl InPlaceKvSdpaState {
+impl KeysValues {
+    fn new(axis: usize) -> KeysValues {
+        KeysValues { k: InPlaceKvCache::new(axis), v: InPlaceKvCache::new(axis) }
+    }
+
     /// Positions held.
     pub fn len(&self) -> usize {
         self.k.len()
@@ -234,7 +269,7 @@ impl InPlaceKvSdpaState {
 
     /// Append positions that [`Self::range`] gave, from this state or from one of the same op.
     pub fn append(&mut self, [k, v]: [&Tensor; 2]) -> TractResult<()> {
-        ensure!(k.shape()[self.axis] == v.shape()[self.axis]);
+        ensure!(k.shape()[self.k.axis] == v.shape()[self.v.axis]);
         self.k.push(k.cast_to::<f32>()?.as_ref())?;
         self.v.push(v.cast_to::<f32>()?.as_ref())
     }
@@ -253,13 +288,13 @@ impl OpState for InPlaceKvSdpaState {
         DynKeyValueCacheState::resolve_symbols(
             state,
             self.past_sequence_fact.clone(),
-            self.k.valid_shape().as_deref(),
+            self.sequences[0].k.valid_shape().as_deref(),
         )
     }
 
     fn eval(
         &mut self,
-        _ctx: &EvalContext,
+        ctx: &EvalContext,
         _op: &dyn Op,
         inputs: TVec<TValue>,
     ) -> TractResult<TVec<TValue>> {
@@ -272,20 +307,42 @@ impl OpState for InPlaceKvSdpaState {
         // Cache K/V in f32 (the dtype FlashSdpaOp computes in); append in place.
         let k_new = inputs[1].cast_to::<f32>()?;
         let v_new = inputs[2].cast_to::<f32>()?;
-        self.k.push(k_new.as_ref())?;
-        self.v.push(v_new.as_ref())?;
+        let whole = Sequences(vec![(0, k_new.shape()[self.axis])]);
+        let told = ctx.shared.and_then(|shared| shared.get::<Sequences>());
+        let Sequences(turn) = told.unwrap_or(&whole);
+        let count = turn.iter().map(|(_, len)| len).sum::<usize>();
+        ensure!(count == k_new.shape()[self.axis], "{turn:?} for {:?}", k_new.shape());
+        ensure!(told.is_none() || inputs.len() == 3 && self.causal, "A mask is for one sequence");
+        let mut at = 0;
+        for (n, (ix, len)) in turn.iter().enumerate() {
+            ensure!(turn[..n].iter().all(|(other, _)| other != ix), "Twice the sequence {ix}");
+            let sequence = self.sequence(*ix);
+            sequence.k.push_range(k_new.as_ref(), at..at + len)?;
+            sequence.v.push_range(v_new.as_ref(), at..at + len)?;
+            at += len;
+        }
 
         let q = inputs[0].cast_to::<f32>()?;
         let qv = q.to_plain_array_view::<f32>()?.into_dimensionality::<Ix4>()?;
-        // Zero-copy views of the valid [0..len] region — no past is ever copied.
-        let kview = self.k.valid_view::<f32>()?.into_dimensionality::<Ix4>()?;
-        let vview = self.v.valid_view::<f32>()?.into_dimensionality::<Ix4>()?;
-
+        ensure!(qv.shape()[2] == count, "{turn:?} for {:?}", qv.shape());
         let mask =
-            inputs.get(3).map(|m| mask_as_4d(m, qv.shape()[2], kview.shape()[2])).transpose()?;
-
+            inputs.get(3).map(|m| mask_as_4d(m, count, self.sequences[0].len())).transpose()?;
+        // Zero-copy views of the valid [0..len] region — no past is ever copied.
+        let parts = turn
+            .iter()
+            .filter(|(_, len)| *len > 0)
+            .map(|(ix, len)| {
+                let KeysValues { k, v } = &self.sequences[*ix];
+                Ok(Part {
+                    queries: *len,
+                    keys: k.valid_view::<f32>()?.into_dimensionality::<Ix4>()?,
+                    values: v.valid_view::<f32>()?.into_dimensionality::<Ix4>()?,
+                    mask: mask.as_ref().map(|m| m.view()),
+                })
+            })
+            .collect::<TractResult<Vec<_>>>()?;
         let flash = FlashSdpaOp { causal: self.causal, scale: self.scale };
-        let o = flash.flash_attention_gqa(qv, kview, vview, mask.as_ref().map(|m| m.view()));
+        let o = flash.attend_parts(qv, &parts);
 
         Ok(tvec!(o.into_tensor().cast_to_dt(input_dt)?.into_owned().into_tvalue()))
     }
@@ -295,9 +352,14 @@ impl OpState for InPlaceKvSdpaState {
     /// state only snapshots it in-process. The valid `[0..len]` regions are copied
     /// out once here — O(len), not per step.
     fn save_to(&self, states: &mut Vec<TValue>) -> TractResult<()> {
-        if !self.k.is_empty() {
-            states.push(self.k.valid_contiguous()?.into_tvalue());
-            states.push(self.v.valid_contiguous()?.into_tvalue());
+        ensure!(
+            self.sequences[1..].iter().all(|s| s.is_empty()),
+            "InPlaceKvSdpa saves one sequence only"
+        );
+        let KeysValues { k, v } = &self.sequences[0];
+        if !k.is_empty() {
+            states.push(k.valid_contiguous()?.into_tvalue());
+            states.push(v.valid_contiguous()?.into_tvalue());
         }
         Ok(())
     }
@@ -311,10 +373,8 @@ impl OpState for InPlaceKvSdpaState {
     ) -> TractResult<()> {
         if let Some(k) = states.next() {
             let v = states.next().context("InPlaceKvSdpa load_from: expected V state after K")?;
-            self.k = InPlaceKvCache::new(self.axis);
-            self.v = InPlaceKvCache::new(self.axis);
-            self.k.push(k.cast_to::<f32>()?.as_ref())?;
-            self.v.push(v.cast_to::<f32>()?.as_ref())?;
+            self.sequences = vec![KeysValues::new(self.axis)];
+            self.sequences[0].append([&k, &v])?;
         }
         self.resolve_symbols(state)
     }
@@ -498,19 +558,68 @@ mod tests {
         let mut a = new()?;
         turn(&mut a, 7, 1.)?;
         let mut b = new()?;
-        ensure!(b.is_empty());
+        ensure!(b.sequence(0).is_empty());
         for range in [0..3, 3..7] {
-            let [k, v] = a.range(range)?;
-            b.append([&k, &v])?;
+            let [k, v] = a.sequence(0).range(range)?;
+            b.sequence(0).append([&k, &v])?;
         }
-        ensure!(a.range(5..8).is_err());
+        ensure!(a.sequence(0).range(5..8).is_err());
         // What it goes back over leaves no trace.
         turn(&mut b, 4, 5.)?;
-        ensure!(b.len() == 11);
-        b.truncate(7);
-        ensure!(b.len() == 7);
+        ensure!(b.sequence(0).len() == 11);
+        b.sequence(0).truncate(7);
+        ensure!(b.sequence(0).len() == 7);
         let (a, b) = (turn(&mut a, 2, 9.)?, turn(&mut b, 2, 9.)?);
         a.close_enough(&b, Approximation::Exact)
+    }
+
+    /// Sequences that go on together, by any number of positions, get what each gets alone.
+    #[test]
+    fn sequences_do_not_see_each_other() -> TractResult<()> {
+        let op = fused_sdpa(true);
+        let new = || op.state(&EvalContext::out_of_plan()).map(|s| s.unwrap());
+        let mut alone: Vec<Box<dyn OpState>> = (0..4).map(|_| new()).collect::<TractResult<_>>()?;
+        let mut together = new()?;
+        let mut shared = TurnShared::new();
+        let turns: [&[(usize, usize)]; 6] = [
+            &[(2, 5)],
+            &[(0, 3), (2, 1), (1, 4)],
+            &[(1, 1), (0, 1), (2, 1)],
+            &[(3, 70), (2, 0), (0, 2)],
+            &[(0, 1), (1, 1), (2, 1), (3, 1)],
+            &[(3, 2), (1, 30)],
+        ];
+        fn with(shared: &TurnShared) -> EvalContext<'_> {
+            EvalContext { shared: Some(shared), ..EvalContext::out_of_plan() }
+        }
+        for (n, sequences) in turns.into_iter().enumerate() {
+            let len = sequences.iter().map(|(_, len)| len).sum();
+            let inputs = [2, 2, 2].into_iter().enumerate().map(|(i, heads)| {
+                let mut t = seq_tensor(&[1, heads, len, 16], (n * 10 + i) as f32);
+                t.try_as_plain_ram_mut()?.as_slice_mut::<f32>()?.iter_mut().for_each(|x| {
+                    *x = x.sin();
+                });
+                Ok(t.into_tvalue())
+            });
+            let inputs = inputs.collect::<TractResult<TVec<TValue>>>()?;
+            shared.insert(Sequences(sequences.to_vec()));
+            let got = together.eval(&with(&shared), &op, inputs.clone())?.remove(0);
+            let mut at = 0;
+            for (ix, len) in sequences.iter().filter(|(_, len)| *len > 0) {
+                let own = inputs.iter().map(|t| Ok(t.slice(2, at, at + len)?.into_tvalue()));
+                let own = own.collect::<TractResult<_>>()?;
+                let expected = alone[*ix].eval(&EvalContext::out_of_plan(), &op, own)?.remove(0);
+                got.slice(2, at, at + len)?.close_enough(&expected, Approximation::Exact)?;
+                at += len;
+            }
+            // Neither twice the same, nor another count of positions.
+            for wrong in [vec![(0, len / 2), (0, len - len / 2)], vec![(0, len + 1)]] {
+                shared.insert(Sequences(wrong));
+                let mut state = together.clone();
+                ensure!(state.eval(&with(&shared), &op, inputs.clone()).is_err());
+            }
+        }
+        Ok(())
     }
 
     #[test]
