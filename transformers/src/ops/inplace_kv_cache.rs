@@ -15,10 +15,10 @@
 //! kernel (reading buffer + length) would use.
 
 use tract_nnef::internal::*;
-use tract_nnef::tract_ndarray::{Array4, Ix4};
+use tract_nnef::tract_ndarray::{Array4, ArrayView4, Ix4};
 
 use crate::ops::dyn_kv_cache::{DynKeyValueCache, DynKeyValueCacheState};
-use crate::ops::flash_sdpa::{FlashSdpaOp, Part};
+use crate::ops::flash_sdpa::{FlashSdpaOp, Number, Part};
 use crate::ops::sdpa::Sdpa;
 
 /// Geometric-growth in-place cache along `axis`.
@@ -135,6 +135,13 @@ fn grow(src: &Tensor, len: usize, new_cap: usize, axis: usize) -> TractResult<Te
     Ok(out)
 }
 
+tract_nnef::tract_core::tract_data::declare_knob!(
+    prepare TRACT_KV_CACHE_F16,
+    bool,
+    false,
+    "Hold in f16 the keys and values that attention grows in place: half the memory, which is most of the time attention takes, for a rounding that models trained in 16 bits are used to. Read when a cache and its attention are fused."
+);
+
 // ===================================================================================
 // Integration: a stateful fused KV-cache + attention op.
 //
@@ -164,6 +171,8 @@ pub struct InPlaceKvSdpa {
     pub axis: usize,
     pub causal: bool,
     pub scale: Option<f32>,
+    /// What the keys and the values are held in, f32 or f16.
+    pub cache_dt: DatumType,
 }
 impl Eq for InPlaceKvSdpa {}
 
@@ -172,7 +181,10 @@ impl Op for InPlaceKvSdpa {
         "InPlaceKvSdpa".into()
     }
     fn info(&self) -> TractResult<Vec<String>> {
-        Ok(vec![format!("axis={}, causal={}, scale={:?}", self.axis, self.causal, self.scale)])
+        Ok(vec![format!(
+            "axis={}, causal={}, scale={:?}, cache={:?}",
+            self.axis, self.causal, self.scale, self.cache_dt
+        )])
     }
     op_as_typed_op!();
 }
@@ -186,7 +198,7 @@ impl EvalOp for InPlaceKvSdpa {
             axis: self.axis,
             causal: self.causal,
             scale: self.scale,
-            sequences: vec![KeysValues::new(self.axis)],
+            sequences: vec![KeysValues::new(self.axis, self.cache_dt)],
         })))
     }
 }
@@ -224,10 +236,35 @@ pub struct InPlaceKvSdpaState {
 }
 
 impl InPlaceKvSdpaState {
+    fn attend<T: Number>(
+        &self,
+        q: ArrayView4<f32>,
+        turn: &[(usize, usize)],
+        mask: Option<ArrayView4<f32>>,
+    ) -> TractResult<Array4<f32>> {
+        // Zero-copy views of the valid [0..len] region — no past is ever copied.
+        let parts = turn
+            .iter()
+            .filter(|(_, len)| *len > 0)
+            .map(|(ix, len)| {
+                let KeysValues { k, v, .. } = &self.sequences[*ix];
+                Ok(Part {
+                    queries: *len,
+                    keys: k.valid_view::<T>()?.into_dimensionality::<Ix4>()?,
+                    values: v.valid_view::<T>()?.into_dimensionality::<Ix4>()?,
+                    mask,
+                })
+            })
+            .collect::<TractResult<Vec<_>>>()?;
+        let flash = FlashSdpaOp { causal: self.causal, scale: self.scale };
+        Ok(flash.attend_parts(q, &parts))
+    }
+
     /// What is held of a sequence, nothing at first.
     pub fn sequence(&mut self, ix: usize) -> &mut KeysValues {
         if self.sequences.len() <= ix {
-            self.sequences.resize_with(ix + 1, || KeysValues::new(self.axis));
+            let dt = self.sequences[0].dt;
+            self.sequences.resize_with(ix + 1, || KeysValues::new(self.axis, dt));
         }
         &mut self.sequences[ix]
     }
@@ -236,6 +273,7 @@ impl InPlaceKvSdpaState {
 /// The keys and the values of a sequence.
 #[derive(Clone, Debug)]
 pub struct KeysValues {
+    dt: DatumType,
     k: InPlaceKvCache,
     v: InPlaceKvCache,
 }
@@ -243,8 +281,8 @@ pub struct KeysValues {
 /// What a caller that shares the start of a sequence between several needs: to take positions out
 /// of a cache, to put them in another, and to go back.
 impl KeysValues {
-    fn new(axis: usize) -> KeysValues {
-        KeysValues { k: InPlaceKvCache::new(axis), v: InPlaceKvCache::new(axis) }
+    fn new(axis: usize, dt: DatumType) -> KeysValues {
+        KeysValues { dt, k: InPlaceKvCache::new(axis), v: InPlaceKvCache::new(axis) }
     }
 
     /// Positions held.
@@ -264,7 +302,7 @@ impl KeysValues {
 
     /// Forget everything, and give the memory back.
     pub fn clear(&mut self) {
-        *self = KeysValues::new(self.k.axis);
+        *self = KeysValues::new(self.k.axis, self.dt);
     }
 
     /// Copy of the keys and of the values of the positions of `range`.
@@ -275,8 +313,8 @@ impl KeysValues {
     /// Append positions that [`Self::range`] gave, from this state or from one of the same op.
     pub fn append(&mut self, [k, v]: [&Tensor; 2]) -> TractResult<()> {
         ensure!(k.shape()[self.k.axis] == v.shape()[self.v.axis]);
-        self.k.push(k.cast_to::<f32>()?.as_ref())?;
-        self.v.push(v.cast_to::<f32>()?.as_ref())
+        self.k.push(k.cast_to_dt(self.dt)?.as_ref())?;
+        self.v.push(v.cast_to_dt(self.dt)?.as_ref())
     }
 }
 
@@ -309,9 +347,10 @@ impl OpState for InPlaceKvSdpaState {
         );
         let input_dt = inputs[0].datum_type();
 
-        // Cache K/V in f32 (the dtype FlashSdpaOp computes in); append in place.
-        let k_new = inputs[1].cast_to::<f32>()?;
-        let v_new = inputs[2].cast_to::<f32>()?;
+        // Append in place.
+        let dt = self.sequences[0].dt;
+        let k_new = inputs[1].cast_to_dt(dt)?;
+        let v_new = inputs[2].cast_to_dt(dt)?;
         let whole = Sequences(vec![(0, k_new.shape()[self.axis])]);
         let told = ctx.shared.and_then(|shared| shared.get::<Sequences>());
         let Sequences(turn) = told.unwrap_or(&whole);
@@ -332,22 +371,12 @@ impl OpState for InPlaceKvSdpaState {
         ensure!(qv.shape()[2] == count, "{turn:?} for {:?}", qv.shape());
         let mask =
             inputs.get(3).map(|m| mask_as_4d(m, count, self.sequences[0].len())).transpose()?;
-        // Zero-copy views of the valid [0..len] region — no past is ever copied.
-        let parts = turn
-            .iter()
-            .filter(|(_, len)| *len > 0)
-            .map(|(ix, len)| {
-                let KeysValues { k, v } = &self.sequences[*ix];
-                Ok(Part {
-                    queries: *len,
-                    keys: k.valid_view::<f32>()?.into_dimensionality::<Ix4>()?,
-                    values: v.valid_view::<f32>()?.into_dimensionality::<Ix4>()?,
-                    mask: mask.as_ref().map(|m| m.view()),
-                })
-            })
-            .collect::<TractResult<Vec<_>>>()?;
-        let flash = FlashSdpaOp { causal: self.causal, scale: self.scale };
-        let o = flash.attend_parts(qv, &parts);
+        let mask = mask.as_ref().map(|m| m.view());
+        let o = match dt {
+            DatumType::F32 => self.attend::<f32>(qv, turn, mask)?,
+            DatumType::F16 => self.attend::<f16>(qv, turn, mask)?,
+            dt => bail!("InPlaceKvSdpa holds keys and values in f32 or f16, not in {dt:?}"),
+        };
 
         Ok(tvec!(o.into_tensor().cast_to_dt(input_dt)?.into_owned().into_tvalue()))
     }
@@ -361,7 +390,7 @@ impl OpState for InPlaceKvSdpaState {
             self.sequences[1..].iter().all(|s| s.is_empty()),
             "InPlaceKvSdpa saves one sequence only"
         );
-        let KeysValues { k, v } = &self.sequences[0];
+        let KeysValues { k, v, .. } = &self.sequences[0];
         if !k.is_empty() {
             states.push(k.valid_contiguous()?.into_tvalue());
             states.push(v.valid_contiguous()?.into_tvalue());
@@ -378,7 +407,7 @@ impl OpState for InPlaceKvSdpaState {
     ) -> TractResult<()> {
         if let Some(k) = states.next() {
             let v = states.next().context("InPlaceKvSdpa load_from: expected V state after K")?;
-            self.sequences = vec![KeysValues::new(self.axis)];
+            self.sequences = vec![KeysValues::new(self.axis, self.sequences[0].dt)];
             self.sequences[0].append([&k, &v])?;
         }
         self.resolve_symbols(state)
@@ -459,6 +488,7 @@ pub fn fuse_inplace_kv_sdpa(
             axis: kc.axis,
             causal: op.is_causal,
             scale,
+            cache_dt: if TRACT_KV_CACHE_F16.get() { f16::datum_type() } else { f32::datum_type() },
         },
         &taps,
     )?;
@@ -488,6 +518,7 @@ mod tests {
             axis: 2,
             causal,
             scale: None,
+            cache_dt: f32::datum_type(),
         }
     }
 
@@ -581,7 +612,41 @@ mod tests {
     /// Sequences that go on together, by any number of positions, get what each gets alone.
     #[test]
     fn sequences_do_not_see_each_other() -> TractResult<()> {
+        for cache_dt in [DatumType::F32, DatumType::F16] {
+            check_sequences(&InPlaceKvSdpa { cache_dt, ..fused_sdpa(true) })?;
+        }
+        Ok(())
+    }
+
+    /// Keys and values held in f16 give what they give in f32, once rounded.
+    #[test]
+    fn halves_give_what_rounded_ones_give() -> TractResult<()> {
         let op = fused_sdpa(true);
+        let ctx = EvalContext::out_of_plan();
+        let mut whole = op.state(&ctx)?.unwrap();
+        let mut half =
+            InPlaceKvSdpa { cache_dt: DatumType::F16, ..op.clone() }.state(&ctx)?.unwrap();
+        for (turn, len) in [5, 1, 40, 3].into_iter().enumerate() {
+            let input = |i: usize| -> TractResult<TValue> {
+                let mut t = seq_tensor(&[1, 2, len, 16], (turn * 10 + i) as f32);
+                t.try_as_plain_ram_mut()?.as_slice_mut::<f32>()?.iter_mut().for_each(|x| {
+                    *x = x.sin();
+                });
+                Ok(t.into_tvalue())
+            };
+            let round = |t: &TValue| -> TractResult<TValue> {
+                Ok(t.cast_to::<f16>()?.cast_to::<f32>()?.into_owned().into_tvalue())
+            };
+            let (q, k, v) = (input(0)?, input(1)?, input(2)?);
+            let rounded = tvec!(q.clone(), round(&k)?, round(&v)?);
+            let expected = whole.eval(&ctx, &op, rounded)?;
+            let got = half.eval(&ctx, &op, tvec!(q, k, v))?;
+            got[0].close_enough(&expected[0], Approximation::Exact)?;
+        }
+        Ok(())
+    }
+
+    fn check_sequences(op: &InPlaceKvSdpa) -> TractResult<()> {
         let new = || op.state(&EvalContext::out_of_plan()).map(|s| s.unwrap());
         let mut alone: Vec<Box<dyn OpState>> = (0..4).map(|_| new()).collect::<TractResult<_>>()?;
         let mut together = new()?;
@@ -608,12 +673,12 @@ mod tests {
             });
             let inputs = inputs.collect::<TractResult<TVec<TValue>>>()?;
             shared.insert(Sequences(sequences.to_vec()));
-            let got = together.eval(&with(&shared), &op, inputs.clone())?.remove(0);
+            let got = together.eval(&with(&shared), op, inputs.clone())?.remove(0);
             let mut at = 0;
             for (ix, len) in sequences.iter().filter(|(_, len)| *len > 0) {
                 let own = inputs.iter().map(|t| Ok(t.slice(2, at, at + len)?.into_tvalue()));
                 let own = own.collect::<TractResult<_>>()?;
-                let expected = alone[*ix].eval(&EvalContext::out_of_plan(), &op, own)?.remove(0);
+                let expected = alone[*ix].eval(&EvalContext::out_of_plan(), op, own)?.remove(0);
                 got.slice(2, at, at + len)?.close_enough(&expected, Approximation::Exact)?;
                 at += len;
             }
@@ -621,7 +686,7 @@ mod tests {
             for wrong in [vec![(0, len / 2), (0, len - len / 2)], vec![(0, len + 1)]] {
                 shared.insert(Sequences(wrong));
                 let mut state = together.clone();
-                ensure!(state.eval(&with(&shared), &op, inputs.clone()).is_err());
+                ensure!(state.eval(&with(&shared), op, inputs.clone()).is_err());
             }
         }
         Ok(())

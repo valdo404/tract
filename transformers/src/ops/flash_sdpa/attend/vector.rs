@@ -1,5 +1,7 @@
 //! The few operations on vectors that the attention needs, for each instruction set.
 
+use tract_nnef::prelude::{Datum, f16};
+
 /// Lanes of the widest vector.
 pub const MAX_LANES: usize = 16;
 
@@ -8,6 +10,8 @@ pub trait Vector: Copy {
     const LANES: usize;
 
     unsafe fn load(from: *const f32) -> Self;
+    /// `LANES` numbers of 16 bits.
+    unsafe fn load_half(from: *const f16) -> Self;
     unsafe fn store(self, to: *mut f32);
     unsafe fn splat(x: f32) -> Self;
     unsafe fn add(self, other: Self) -> Self;
@@ -29,12 +33,38 @@ pub trait Vector: Copy {
     }
 }
 
+/// What keys and values are held in. They are computed with as f32.
+pub trait Number: Datum + Copy {
+    /// # Safety
+    /// `V::LANES` numbers have to be there, and the processor has to have the instructions of `V`.
+    unsafe fn load<V: Vector>(from: *const Self) -> V;
+}
+
+impl Number for f32 {
+    #[inline(always)]
+    unsafe fn load<V: Vector>(from: *const f32) -> V {
+        unsafe { V::load(from) }
+    }
+}
+
+impl Number for f16 {
+    #[inline(always)]
+    unsafe fn load<V: Vector>(from: *const f16) -> V {
+        unsafe { V::load_half(from) }
+    }
+}
+
 impl Vector for f32 {
     const LANES: usize = 1;
 
     #[inline(always)]
     unsafe fn load(from: *const f32) -> Self {
         unsafe { *from }
+    }
+
+    #[inline(always)]
+    unsafe fn load_half(from: *const f16) -> Self {
+        unsafe { (*from).to_f32() }
     }
 
     #[inline(always)]
@@ -102,6 +132,11 @@ impl Vector for Avx512 {
     #[inline(always)]
     unsafe fn load(from: *const f32) -> Self {
         unsafe { Avx512(_mm512_loadu_ps(from)) }
+    }
+
+    #[inline(always)]
+    unsafe fn load_half(from: *const f16) -> Self {
+        unsafe { Avx512(_mm512_cvtph_ps(_mm256_loadu_si256(from.cast()))) }
     }
 
     #[inline(always)]
@@ -173,6 +208,11 @@ impl Vector for Avx2 {
     #[inline(always)]
     unsafe fn load(from: *const f32) -> Self {
         unsafe { Avx2(_mm256_loadu_ps(from)) }
+    }
+
+    #[inline(always)]
+    unsafe fn load_half(from: *const f16) -> Self {
+        unsafe { Avx2(_mm256_cvtph_ps(_mm_loadu_si128(from.cast()))) }
     }
 
     #[inline(always)]
@@ -257,6 +297,22 @@ impl Vector for Neon {
     #[inline(always)]
     unsafe fn load(from: *const f32) -> Self {
         unsafe { Neon(vld1q_f32(from)) }
+    }
+
+    #[inline(always)]
+    unsafe fn load_half(from: *const f16) -> Self {
+        // In every processor of 64 bits, but its intrinsic asks for the arithmetic in 16 bits.
+        unsafe {
+            let wide: float32x4_t;
+            std::arch::asm!(
+                "ldr {x:d}, [{from}]",
+                "fcvtl {x:v}.4s, {x:v}.4h",
+                from = in(reg) from,
+                x = out(vreg) wide,
+                options(pure, readonly, nostack, preserves_flags),
+            );
+            Neon(wide)
+        }
     }
 
     #[inline(always)]
