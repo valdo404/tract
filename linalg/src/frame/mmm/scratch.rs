@@ -53,7 +53,7 @@ impl TLSScratch {
                 #[allow(clippy::single_match)]
                 if matches!(scratch.ker_specs[*ker_spec], FusedKerSpec::AddMatMul { .. }) {
                     let scratch = &mut *(self.blob.as_ptr().add(*loc) as *mut AddMatMulTemp);
-                    scratch.panel_a_id = usize::MAX;
+                    scratch.panels_a = [(usize::MAX, std::ptr::null()); PANELS_KEPT];
                     scratch.panel_b_id = usize::MAX;
                 };
             }
@@ -82,11 +82,10 @@ pub struct ScratchSpaceImpl<TI: LADatum> {
     pub(super) matmul_item_bytes: usize,
     /// Whether the last `AddMatMul` whose operands differ in eagerness has an eager `a`.
     pub(super) prefer_col_outer: bool,
-    /// Whether an `AddMatMul` takes `a` through a [`super::PanelExtractInput`]. The
-    /// tile walk keeps only the last extracted A panel, so such a product walks
-    /// row-outer and unblocked: each A panel is extracted once per rectangle, at
-    /// the cost of re-streaming B per A panel.
-    pub(super) extracts_a: bool,
+    /// How many of the panels an `AddMatMul` takes from a [`super::PanelExtractInput`] a thread
+    /// keeps at once, 0 if there is no such product. The walk goes by blocks of as many, so that
+    /// each panel is extracted once per rectangle.
+    pub(super) extracted_a: usize,
     /// One eager product plus one store: their per-tile specs are written directly.
     simple: Option<SimpleTile>,
     border_direct: bool,
@@ -110,6 +109,24 @@ struct SimpleTile {
     store: OutputStore,
 }
 
+/// Room for `count` panels, `stride` bytes apart.
+#[derive(Debug, Clone, Copy)]
+struct PanelBuffers {
+    offset: usize,
+    stride: usize,
+    count: usize,
+}
+
+/// Extracted panels of `a` to keep for a product of `n_panels` columns of tiles. Those of a block
+/// are read again for each panel of `b`, which leaves room for it in the second level of cache.
+fn panels_to_keep(panel_bytes: usize, n_panels: usize) -> usize {
+    let info = crate::cache::cache_info();
+    if n_panels < 2 || panel_bytes == 0 {
+        return 1;
+    }
+    (info.l2 / info.l2_sharers_or_one() / 3 / panel_bytes).clamp(1, PANELS_KEPT)
+}
+
 #[derive(Debug, new)]
 struct LocDependent {
     spec: usize,
@@ -117,7 +134,7 @@ struct LocDependent {
     // offset for the location dependent structure
     loc: usize,
     // offset of its associated dynamic-size buffers
-    buffer_a: Option<usize>,
+    buffer_a: Option<PanelBuffers>,
     buffer_b: Option<usize>,
     // eager packed operands: panel pointers are plain base + panel * stride
     eager: Option<EagerPanels>,
@@ -128,10 +145,13 @@ struct LocDependent {
 impl<TI: LADatum> ScratchSpace for ScratchSpaceImpl<TI> {}
 unsafe impl<TI: LADatum> Send for ScratchSpaceImpl<TI> {}
 
+/// Extracted panels a thread keeps at most.
+const PANELS_KEPT: usize = 16;
+
 #[derive(Debug)]
 struct AddMatMulTemp {
-    ptr_a: *const u8,
-    panel_a_id: usize,
+    /// Panels of `a` with their ids: panel `i` is at `i` modulo how many are kept.
+    panels_a: [(usize, *const u8); PANELS_KEPT],
     ptr_b: *const u8,
     panel_b_id: usize,
 }
@@ -198,7 +218,7 @@ impl<TI: LADatum> ScratchSpaceImpl<TI> {
         self.matmul_k = 0;
         self.matmul_item_bytes = TI::datum_type().size_of();
         self.prefer_col_outer = false;
-        self.extracts_a = false;
+        self.extracted_a = 0;
         self.simple = None;
         self.border_direct = false;
         let mut seen_matmul = false;
@@ -327,8 +347,15 @@ impl<TI: LADatum> ScratchSpaceImpl<TI> {
                         self.prefer_col_outer = col;
                     }
                     let a_buffer = a.scratch_panel_buffer_layout();
-                    self.extracts_a |= a_buffer.is_some()
-                        && a.downcast_ref::<super::PanelExtractInput>().is_some();
+                    let mut kept = 1;
+                    if let Some(buffer) = a_buffer
+                        && a.downcast_ref::<super::PanelExtractInput>().is_some()
+                    {
+                        kept = panels_to_keep(buffer.pad_to_align().size(), n.div_ceil(ker.nr()));
+                        // Products walk together: the most frugal decides.
+                        self.extracted_a =
+                            if self.extracted_a == 0 { kept } else { kept.min(self.extracted_a) };
+                    }
                     ensure!(
                         k == b.k() && (k == 0 || (a.mn() >= m && b.mn() >= n)),
                         "AddMatMul operands do not fit a {m}x{n} product: a is {}x{k}, b is {}x{}",
@@ -358,8 +385,12 @@ impl<TI: LADatum> ScratchSpaceImpl<TI> {
                     if let Some(tmp) = a_buffer {
                         align = tmp.align().lcm(&align);
                         offset = Integer::next_multiple_of(&offset, &tmp.align());
-                        ld.buffer_a = Some(offset);
-                        offset += tmp.size();
+                        ld.buffer_a = Some(PanelBuffers {
+                            offset,
+                            stride: tmp.pad_to_align().size(),
+                            count: kept,
+                        });
+                        offset += tmp.pad_to_align().size() * kept;
                     }
                     if let Some(tmp) = b.scratch_panel_buffer_layout() {
                         align = tmp.align().lcm(&align);
@@ -573,13 +604,15 @@ impl<TI: LADatum> ScratchSpaceImpl<TI> {
                         let scratch = (tls.blob.as_mut_ptr().add(*loc) as *mut AddMatMulTemp)
                             .as_mut()
                             .unwrap();
-                        if scratch.panel_a_id != down {
-                            scratch.ptr_a = a.panel_bytes(
-                                down,
-                                buffer_a.map(|o| tls.blob.as_mut_ptr().add(o)),
-                            )?;
-                            scratch.panel_a_id = down;
+                        let kept = buffer_a.map_or(1, |b| b.count);
+                        let panel_a = &mut scratch.panels_a[down % kept];
+                        if panel_a.0 != down {
+                            let to = buffer_a.map(|b| {
+                                tls.blob.as_mut_ptr().add(b.offset + down % kept * b.stride)
+                            });
+                            *panel_a = (down, a.panel_bytes(down, to)?);
                         }
+                        let ptr_a = panel_a.1;
                         if scratch.panel_b_id != right {
                             scratch.ptr_b = b.panel_bytes(
                                 right,
@@ -587,12 +620,7 @@ impl<TI: LADatum> ScratchSpaceImpl<TI> {
                             )?;
                             scratch.panel_b_id = right;
                         }
-                        FKS::AddMatMul {
-                            k: b.k(),
-                            pa: scratch.ptr_a,
-                            pb: scratch.ptr_b,
-                            packing: *packing,
-                        }
+                        FKS::AddMatMul { k: b.k(), pa: ptr_a, pb: scratch.ptr_b, packing: *packing }
                     }
                     _ => std::hint::unreachable_unchecked(),
                 };
@@ -834,13 +862,15 @@ impl<TI: LADatum> ScratchSpaceImpl<TI> {
                     }
                     FS::AddMatMul { a, b, packing } => {
                         let scratch = (loc as *mut AddMatMulTemp).as_mut().unwrap();
-                        if scratch.panel_a_id != down {
-                            scratch.ptr_a = a.panel_bytes(
-                                down,
-                                buffer_a.map(|o| tls.blob.as_mut_ptr().add(o)),
-                            )?;
-                            scratch.panel_a_id = down;
+                        let kept = buffer_a.map_or(1, |b| b.count);
+                        let panel_a = &mut scratch.panels_a[down % kept];
+                        if panel_a.0 != down {
+                            let to = buffer_a.map(|b| {
+                                tls.blob.as_mut_ptr().add(b.offset + down % kept * b.stride)
+                            });
+                            *panel_a = (down, a.panel_bytes(down, to)?);
                         }
+                        let ptr_a = panel_a.1;
                         if scratch.panel_b_id != right {
                             scratch.ptr_b = b.panel_bytes(
                                 right,
@@ -849,7 +879,7 @@ impl<TI: LADatum> ScratchSpaceImpl<TI> {
                             scratch.panel_b_id = right;
                         }
                         let packing = *packing | live;
-                        FKS::AddMatMul { k: b.k(), pa: scratch.ptr_a, pb: scratch.ptr_b, packing }
+                        FKS::AddMatMul { k: b.k(), pa: ptr_a, pb: scratch.ptr_b, packing }
                     }
                     _ => std::hint::unreachable_unchecked(),
                 };

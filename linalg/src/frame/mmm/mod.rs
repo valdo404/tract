@@ -730,18 +730,42 @@ unsafe fn run_blocked<K: MatMatMulKer>(
         let elem = scratch.matmul_item_bytes;
         let (mr, nr) = (ker.mr(), ker.nr());
         let (m_panels, n_panels) = (m.len(), n.len());
-        let (blk, blk_outer, col_outer) = if scratch.extracts_a {
-            (usize::MAX, usize::MAX, false)
-        } else {
-            let l2_share = llc_share.min(crate::cache::cache_info().l2_sharers_or_one());
-            let blk = inner_block_edge(mr, nr, k, elem, m_panels, n_panels, col_outer, l2_share);
-            let blk_outer = outer_block_edge(mr, nr, k, elem, blk, m_panels, n_panels, llc_share);
-            (blk, blk_outer, col_outer)
-        };
+        if scratch.extracted_a > 0 {
+            return run_by_extracted_blocks(ker, m, n, scratch, non_linear);
+        }
+        let l2_share = llc_share.min(crate::cache::cache_info().l2_sharers_or_one());
+        let blk = inner_block_edge(mr, nr, k, elem, m_panels, n_panels, col_outer, l2_share);
+        let blk_outer = outer_block_edge(mr, nr, k, elem, blk, m_panels, n_panels, llc_share);
         scratch.run_in_tls_scope(|scratch, tls| {
             for_each_blocked_tile(m, n, blk, blk_outer, col_outer, |ia, ib| {
                 scratch.run_one_tile(ker, non_linear, tls, ia, ib)
             })
+        })
+    }
+}
+
+/// The tiles of a rectangle whose A panels are extracted, by blocks of as many as a thread keeps.
+///
+/// A block goes column after column. Going row after row instead comes back to a column of C once
+/// all the others were written, and columns a power of two apart evict each other meanwhile.
+unsafe fn run_by_extracted_blocks<K: MatMatMulKer>(
+    ker: &K,
+    m: Range<usize>,
+    n: Range<usize>,
+    scratch: &ScratchSpaceImpl<K::Acc>,
+    non_linear: &[FusedSpec],
+) -> TractResult<()> {
+    unsafe {
+        scratch.run_in_tls_scope(|scratch, tls| {
+            for first in m.clone().step_by(scratch.extracted_a) {
+                let block = first..m.end.min(first + scratch.extracted_a);
+                for ib in n.clone() {
+                    for ia in block.clone() {
+                        scratch.run_one_tile(ker, non_linear, tls, ia, ib)?;
+                    }
+                }
+            }
+            Ok(())
         })
     }
 }
