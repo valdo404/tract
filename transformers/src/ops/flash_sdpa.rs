@@ -3,14 +3,15 @@ use tract_nnef::tract_ndarray::{Array4, ArrayView4, Ix4, s};
 
 mod attend;
 
+pub use attend::Number;
 use attend::{Head, Sight, attend};
 
 /// Queries that follow each other, and what they read: arrays as
 /// [`FlashSdpaOp::flash_attention_gqa`] takes them.
-pub struct Part<'a> {
+pub struct Part<'a, T> {
     pub queries: usize,
-    pub keys: ArrayView4<'a, f32>,
-    pub values: ArrayView4<'a, f32>,
+    pub keys: ArrayView4<'a, T>,
+    pub values: ArrayView4<'a, T>,
     pub mask: Option<ArrayView4<'a, f32>>,
 }
 
@@ -189,8 +190,8 @@ impl FlashSdpaOp {
     }
 
     /// The same, for queries that do not all read the same keys and values: consecutive ones
-    /// share a part.
-    pub fn attend_parts(&self, q: ArrayView4<f32>, parts: &[Part]) -> Array4<f32> {
+    /// share a part. Keys and values in f16 are half as much memory to go through.
+    pub fn attend_parts<T: Number>(&self, q: ArrayView4<f32>, parts: &[Part<T>]) -> Array4<f32> {
         let (batch_size, num_q_heads, q_len, head_dim) = q.dim();
         assert_eq!(parts.iter().map(|part| part.queries).sum::<usize>(), q_len);
         let scale = self.scale.unwrap_or((head_dim as f32).recip().sqrt());
@@ -226,9 +227,9 @@ impl FlashSdpaOp {
         out
     }
 
-    fn attend_head(
+    fn attend_head<T: Number>(
         &self,
-        part: &Part,
+        part: &Part<T>,
         batch: usize,
         (head, heads): (usize, usize),
         queries: &[f32],
