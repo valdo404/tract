@@ -20,6 +20,7 @@ pub trait Vector: Copy {
     unsafe fn mul_add(self, b: Self, c: Self) -> Self;
     /// The largest of each lane, that of `other` where `self` is a NaN.
     unsafe fn max(self, other: Self) -> Self;
+    /// The high half added to the low one, and so on with the halves of the result.
     unsafe fn sum(self) -> f32;
     unsafe fn largest(self) -> f32;
     /// 2 to the power of the integer in the low bits of each lane.
@@ -347,7 +348,7 @@ impl Vector for Neon {
 
     #[inline(always)]
     unsafe fn sum(self) -> f32 {
-        unsafe { vaddvq_f32(self.0) }
+        unsafe { vaddv_f32(vadd_f32(vget_low_f32(self.0), vget_high_f32(self.0))) }
     }
 
     #[inline(always)]

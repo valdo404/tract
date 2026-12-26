@@ -378,7 +378,11 @@ impl OpState for InPlaceKvSdpaState {
             dt => bail!("InPlaceKvSdpa holds keys and values in f32 or f16, not in {dt:?}"),
         };
 
-        Ok(tvec!(o.into_tensor().cast_to_dt(input_dt)?.into_owned().into_tvalue()))
+        let mut o = o.into_tensor();
+        if input_dt != o.datum_type() {
+            o = o.cast_to_dt(input_dt)?.into_owned();
+        }
+        Ok(tvec!(o.into_tvalue()))
     }
 
     /// Persist the accumulated cache as two state tensors `[K_valid, V_valid]`, so a
