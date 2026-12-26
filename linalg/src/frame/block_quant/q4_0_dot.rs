@@ -44,7 +44,8 @@ pub(super) fn pack_weights(
     let m = input.len().checked_div(row_bytes).unwrap_or(0);
     let panel_bytes = blocks * weight_block_bytes(r);
     let panels = m.divceil(r);
-    let mut blob = unsafe { Blob::for_layout(Layout::from_size_align(panel_bytes * panels, 128)?) };
+    let mut blob =
+        unsafe { Blob::for_weights(Layout::from_size_align(panel_bytes * panels, 128)?) };
     blob.fill(0);
     for row in 0..m {
         let input = &input[row * row_bytes..][..row_bytes];

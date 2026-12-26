@@ -85,7 +85,7 @@ pub(super) fn pack(
     };
     let panel_bytes = row_bytes * r;
     let mut blob =
-        unsafe { Blob::for_layout(Layout::from_size_align(panel_bytes * m.div_ceil(r), 128)?) };
+        unsafe { Blob::for_weights(Layout::from_size_align(panel_bytes * m.div_ceil(r), 128)?) };
     blob[..input.len()].copy_from_slice(input);
     blob[input.len()..].fill(0);
     Ok(EagerPackedInput {

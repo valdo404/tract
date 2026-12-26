@@ -39,6 +39,9 @@ string-interner.workspace = true
 parking_lot.workspace = true
 zip = { workspace = true, optional = true }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+libc.workspace = true
+
 [target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
 criterion.workspace = true
 proptest.workspace = true

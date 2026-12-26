@@ -37,7 +37,7 @@ pub(super) fn pack(
     };
     let panel_bytes = blocks * r * ROW_BLOCK_BYTES;
     let mut blob =
-        unsafe { Blob::for_layout(Layout::from_size_align(panel_bytes * m.div_ceil(r), 128)?) };
+        unsafe { Blob::for_weights(Layout::from_size_align(panel_bytes * m.div_ceil(r), 128)?) };
     blob.fill(0);
     for (mn, native_row) in input.chunks_exact(row_bytes.max(1)).enumerate().take(m) {
         let (panel, row) = (mn / r, mn % r);
