@@ -23,7 +23,7 @@ pub const fn weight_block_bytes(r: usize) -> usize {
 ///
 /// The low halves of the bytes of a group are the first half of the rows, the high ones the rest,
 /// so that a mask and a shift give two whole vectors.
-fn code_at(r: usize, row: usize, k: usize) -> (usize, bool) {
+pub(super) fn code_at(r: usize, row: usize, k: usize) -> (usize, bool) {
     let half = r / 2;
     (k / GROUP * r * 2 + row % half * GROUP + k % GROUP, row >= half)
 }
@@ -544,9 +544,10 @@ pub fn with_packings<const MR: usize, const NR: usize>(
 /// The same, for a kernel that puts the codes of a chunk on one scale.
 pub fn with_chunks<const MR: usize, const NR: usize>(
     k: crate::mmm::DynKernel<MR, NR, f32>,
+    bq: &dyn BlockQuant,
     dt: DatumType,
 ) -> crate::mmm::DynKernel<MR, NR, f32> {
-    let weights = PackedBlockQuantFormat::by_chunks(&Q4_0, MR);
+    let weights = PackedBlockQuantFormat::by_chunks(bq, MR);
     with_weights(k, weights, PackedQ8Activations::new(dt, NR, Layout::ChunksByGroups))
 }
 
@@ -562,11 +563,11 @@ pub fn with_weights<const MR: usize, const NR: usize>(
 }
 
 /// Runs a kernel of the family: `add_blocks` adds the products of some blocks to the accumulators,
-/// for as many of the first columns as it is told at least.
+/// for as many of the first columns as it is told at least. It is given the packing first.
 #[inline(always)]
 pub unsafe fn run<const MR: usize, const NR: usize>(
     mut op: *const crate::mmm::FusedKerSpec<f32>,
-    add_blocks: impl Fn(*const u8, *const u8, usize, usize, &mut [[f32; NR]; MR]),
+    add_blocks: impl Fn(usize, *const u8, *const u8, usize, usize, &mut [[f32; NR]; MR]),
 ) -> isize {
     use crate::mmm::FusedKerSpec;
     let mut ab = [[0f32; NR]; MR];
@@ -574,15 +575,13 @@ pub unsafe fn run<const MR: usize, const NR: usize>(
         loop {
             match *op {
                 FusedKerSpec::Done => return 0,
-                FusedKerSpec::AddMatMul { k, pa, pb, packing }
-                    if matches!(packing & 0xffff, F32 | F16) =>
-                {
+                FusedKerSpec::AddMatMul { k, pa, pb, packing } if packing & 0xffff != 0 => {
                     // See `MatMatMulKer::live_cols`.
                     let live = match packing >> 16 {
                         0 => NR,
                         live => live,
                     };
-                    add_blocks(pa, pb, k.div_ceil(BLOCK), live, &mut ab)
+                    add_blocks(packing & 0xffff, pa, pb, k.div_ceil(BLOCK), live, &mut ab)
                 }
                 FusedKerSpec::AddMatMul { k, pa, pb, packing } if packing >> 16 != 0 => {
                     let all = FusedKerSpec::AddMatMul { k, pa, pb, packing: packing & 0xffff };

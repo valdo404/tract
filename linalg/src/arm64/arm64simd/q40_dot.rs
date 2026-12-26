@@ -172,11 +172,11 @@ mod sdot {
 }
 
 unsafe fn kernel_16x1(op: *const crate::mmm::FusedKerSpec<f32>) -> isize {
-    unsafe { run::<16, 1>(op, |pa, pb, k, _, ab| sdot::add_blocks_16x1(pa, pb, k, ab)) }
+    unsafe { run::<16, 1>(op, |_, pa, pb, k, _, ab| sdot::add_blocks_16x1(pa, pb, k, ab)) }
 }
 
 unsafe fn kernel_16x4(op: *const crate::mmm::FusedKerSpec<f32>) -> isize {
-    unsafe { run::<16, 4>(op, |pa, pb, k, _, ab| sdot::add_blocks_16x4(pa, pb, k, ab)) }
+    unsafe { run::<16, 4>(op, |_, pa, pb, k, _, ab| sdot::add_blocks_16x4(pa, pb, k, ab)) }
 }
 
 // Above every kernel that reads these weights as floats, whatever its instruction set.
