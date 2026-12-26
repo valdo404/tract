@@ -12,6 +12,7 @@ use std::fmt::{Debug, Display};
 use std::hash::Hash;
 use std::sync::Arc;
 
+pub mod ggml_dot;
 mod ggml_k;
 mod helpers;
 mod iq2_s;
@@ -283,9 +284,14 @@ impl PackedBlockQuantFormat {
         PackedBlockQuantFormat { by_groups: true, ..Self::new(bq, r, 0, false) }
     }
 
-    /// The same, for kernels that put the codes of a chunk on one scale as they read them.
-    pub fn by_chunks(bq: &q4_0::BaseQ4_0, r: usize) -> Self {
-        PackedBlockQuantFormat { one_scale: true, ..Self::by_groups(bq, r) }
+    /// The same, for kernels that put the codes of a chunk on one scale as they read them. Other
+    /// formats of ggml than Q4_0 are laid out by [`ggml_dot`].
+    pub fn by_chunks(bq: &dyn BlockQuant, r: usize) -> Self {
+        PackedBlockQuantFormat { by_groups: true, one_scale: true, ..Self::new(bq, r, 0, false) }
+    }
+
+    fn by_ggml_dot(&self) -> bool {
+        self.one_scale && !(*self.bq).dyn_eq(&Q4_0)
     }
 
     pub fn simulate_precision_loss(
@@ -297,6 +303,9 @@ impl PackedBlockQuantFormat {
     }
 
     pub fn pack(&self, input: &[u8], k: usize) -> TractResult<EagerPackedInput> {
+        if self.by_ggml_dot() {
+            return ggml_dot::pack_weights(self, input, k);
+        }
         if self.by_groups {
             return q4_0_dot::pack_weights(self, input, k);
         }
@@ -306,6 +315,9 @@ impl PackedBlockQuantFormat {
 
 impl MMMInputFormat for PackedBlockQuantFormat {
     fn simulate_precision_loss(&self, tensor: Tensor) -> TractResult<Tensor> {
+        if self.by_ggml_dot() {
+            return ggml_dot::simulate_one_scale(self, tensor);
+        }
         if self.one_scale {
             return q4_0_dot::simulate_one_scale(tensor);
         }
@@ -391,6 +403,9 @@ impl MMMInputFormat for PackedBlockQuantFormat {
     }
 
     fn mem_size(&self, k: TDim, mn: TDim) -> TDim {
+        if self.by_ggml_dot() {
+            return ggml_dot::mem_size(self, k, mn);
+        }
         k * mn * self.bq.packed_block_bytes(self.zip) / self.bq.block_len()
     }
 
@@ -400,6 +415,10 @@ impl MMMInputFormat for PackedBlockQuantFormat {
         mn: usize,
         slice: &mut [f16],
     ) -> TractResult<()> {
+        if self.by_ggml_dot() {
+            ensure!(slice.len() == data.fact.k);
+            return ggml_dot::extract_row(self, data, mn, |k, x| slice[k] = f16::from_f32(x));
+        }
         if self.by_groups {
             ensure!(slice.len() == data.fact.k);
             return q4_0_dot::extract_row(self, data, mn, |k, x| slice[k] = f16::from_f32(x));
@@ -413,6 +432,10 @@ impl MMMInputFormat for PackedBlockQuantFormat {
         mn: usize,
         slice: &mut [f32],
     ) -> TractResult<()> {
+        if self.by_ggml_dot() {
+            ensure!(slice.len() == data.fact.k);
+            return ggml_dot::extract_row(self, data, mn, |k, x| slice[k] = x);
+        }
         if self.by_groups {
             ensure!(slice.len() == data.fact.k);
             return q4_0_dot::extract_row(self, data, mn, |k, x| slice[k] = x);

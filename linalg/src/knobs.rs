@@ -36,7 +36,7 @@ tract_data::declare_knob!(
     prepare TRACT_Q40_INT8,
     bool,
     false,
-    "Multiply Q4_0 weights in integers, by activations rounded to 8 bits by blocks of 32 values, where SDOT or AVX-512 VNNI is there to do it. Much faster and slightly less precise. Read when the matmul is lowered."
+    "Multiply Q4_0 weights in integers, by activations rounded to 8 bits, where SDOT or AVX-512 VNNI is there to do it. Q4_1, Q8_0 and the K-quants too with AVX-512 VNNI. Much faster and slightly less precise. Read when the matmul is lowered."
 );
 
 tract_data::declare_knob!(

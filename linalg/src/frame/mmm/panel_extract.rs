@@ -262,7 +262,8 @@ pub mod test {
     }
 
     /// Neither side is plain: the rows read back from both have to be the same, but for what a
-    /// format of 8 bits rounds.
+    /// format of 8 bits rounds: half a unit, of which the largest number is 127, or 119 where
+    /// a scale has no room for more.
     fn test_packing_other(
         extractor: &PanelExtractor,
         blocks: usize,
@@ -295,7 +296,7 @@ pub mod test {
                 extracted.extract_at_mn_f32(row, &mut to)?;
                 let max = from.iter().fold(0f32, |max, x| max.max(x.abs()));
                 for (from, to) in from.iter().zip(&to) {
-                    assert!((from - to).abs() <= max / 250., "{from} {to}");
+                    assert!((from - to).abs() <= max / 235., "{from} {to}");
                 }
             }
         }
