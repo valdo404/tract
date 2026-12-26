@@ -216,10 +216,7 @@ thread_local! {
 
 impl TypedOp for OptMatMulPack {
     fn output_facts(&self, inputs: &[&TypedFact]) -> TractResult<TVec<TypedFact>> {
-        match self.mode_picker {
-            ModePicker::Single => ensure!(self.packers.len() == 1),
-            ModePicker::VecVsMat => ensure!(self.packers.len() == 2),
-        }
+        ensure!(self.packers.len() == self.mode_picker.modes());
         let k = inputs[0].shape[self.k_axis].clone();
         let mn = inputs[0].shape[self.mn_axis].clone();
         let exotic_fact = DynPackedExoticFact { k, mn, packers: self.packers.clone() };

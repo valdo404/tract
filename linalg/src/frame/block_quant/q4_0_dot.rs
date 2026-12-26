@@ -384,11 +384,12 @@ pub fn with_weights<const MR: usize, const NR: usize>(
     k
 }
 
-/// Runs a kernel of the family: `block` adds the product of one block to the accumulators.
+/// Runs a kernel of the family: `add_blocks` adds the products of some blocks to the accumulators,
+/// for as many of the first columns as it is told at least.
 #[inline(always)]
 pub unsafe fn run<const MR: usize, const NR: usize>(
     mut op: *const crate::mmm::FusedKerSpec<f32>,
-    add_blocks: impl Fn(*const u8, *const u8, usize, &mut [[f32; NR]; MR]),
+    add_blocks: impl Fn(*const u8, *const u8, usize, usize, &mut [[f32; NR]; MR]),
 ) -> isize {
     use crate::mmm::FusedKerSpec;
     let mut ab = [[0f32; NR]; MR];
@@ -396,8 +397,21 @@ pub unsafe fn run<const MR: usize, const NR: usize>(
         loop {
             match *op {
                 FusedKerSpec::Done => return 0,
-                FusedKerSpec::AddMatMul { k, pa, pb, packing: F32 | F16 } => {
-                    add_blocks(pa, pb, k.div_ceil(BLOCK), &mut ab)
+                FusedKerSpec::AddMatMul { k, pa, pb, packing }
+                    if matches!(packing & 0xffff, F32 | F16) =>
+                {
+                    // See `MatMatMulKer::live_cols`.
+                    let live = match packing >> 16 {
+                        0 => NR,
+                        live => live,
+                    };
+                    add_blocks(pa, pb, k.div_ceil(BLOCK), live, &mut ab)
+                }
+                FusedKerSpec::AddMatMul { k, pa, pb, packing } if packing >> 16 != 0 => {
+                    let all = FusedKerSpec::AddMatMul { k, pa, pb, packing: packing & 0xffff };
+                    if crate::generic::mmm::apply(&mut ab, &all) != 0 {
+                        return 1;
+                    }
                 }
                 _ => {
                     if crate::generic::mmm::apply(&mut ab, &*op) != 0 {
