@@ -35,6 +35,8 @@ pub trait Vector: Copy {
 
 /// What keys and values are held in. They are computed with as f32.
 pub trait Number: Datum + Copy {
+    /// # Safety
+    /// `V::LANES` numbers have to be there, and the processor has to have the instructions of `V`.
     unsafe fn load<V: Vector>(from: *const Self) -> V;
 }
 

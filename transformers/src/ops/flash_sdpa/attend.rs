@@ -361,7 +361,6 @@ mod tests {
                             .collect();
                         let total: f64 = weights.iter().sum();
                         let total = if total == 0. { 1. } else { total };
-                        let weights = weights;
                         (0..dim)
                             .map(|d| {
                                 let sum: f64 =
