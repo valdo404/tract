@@ -9,7 +9,7 @@ use crate::transform::ModelTransform;
 use tract_itertools::Itertools;
 
 /// `block_quant(format: "Q4_K")`: the block format the transform quantizes to, Q4_0 when
-/// left out. One of Q4_0, Q2_0_T or the ggml formats (Q8_0, Q4_K, Q5_K, Q6_K, IQ2_S).
+/// left out. One of Q4_0, Q2_0_T or the ggml formats (Q4_1, Q8_0, Q4_K, Q5_K, Q6_K, IQ2_S).
 #[derive(Debug, serde::Deserialize)]
 pub struct BlockQuantConfig {
     #[serde(default = "BlockQuantConfig::default_format")]
