@@ -4,7 +4,6 @@
 //! The codes stay between 0 and 15, their zero at 8. It comes out as `8 * sum(activations)`,
 //! which the packing of the activations computes once by block and column.
 
-use std::alloc::Layout;
 use std::ops::Range;
 
 use super::*;
@@ -20,13 +19,24 @@ pub const fn weight_block_bytes(r: usize) -> usize {
     r * 2 + r * BLOCK / 2
 }
 
-/// Where the code of (`row`, `k`) is in a block: its byte, and whether it is the high half.
+/// Where the code of (`row`, `k`) is among those of a block: its byte, and whether it is the high half.
 ///
 /// The low halves of the bytes of a group are the first half of the rows, the high ones the rest,
 /// so that a mask and a shift give two whole vectors.
 fn code_at(r: usize, row: usize, k: usize) -> (usize, bool) {
     let half = r / 2;
-    (r * 2 + k / GROUP * r * 2 + row % half * GROUP + k % GROUP, row >= half)
+    (k / GROUP * r * 2 + row % half * GROUP + k % GROUP, row >= half)
+}
+
+/// Where the scales and the codes of a block are in a panel of `blocks` of them. By chunks, all the
+/// scales of a chunk come first, for kernels to read the panel in order.
+fn block_at(format: &PackedBlockQuantFormat, blocks: usize, block: usize) -> (usize, usize) {
+    let r = format.r;
+    let together = if format.one_scale { CHUNK / BLOCK } else { 1 };
+    let first = block / together * together;
+    let at = first * weight_block_bytes(r);
+    let scales = together.min(blocks - first) * r * 2;
+    (at + (block - first) * r * 2, at + scales + (block - first) * r * BLOCK / 2)
 }
 
 const Q4_0_BLOCK_BYTES: usize = 2 + BLOCK / 2;
@@ -44,22 +54,22 @@ pub(super) fn pack_weights(
     let m = input.len().checked_div(row_bytes).unwrap_or(0);
     let panel_bytes = blocks * weight_block_bytes(r);
     let panels = m.divceil(r);
-    let mut blob =
-        unsafe { Blob::for_weights(Layout::from_size_align(panel_bytes * panels, 128)?) };
+    let mut blob = unsafe {
+        Blob::for_weights(std::alloc::Layout::from_size_align(panel_bytes * panels, 128)?)
+    };
     blob.fill(0);
     for row in 0..m {
         let input = &input[row * row_bytes..][..row_bytes];
         let panel = &mut blob[row / r * panel_bytes..][..panel_bytes];
         let row = row % r;
-        for (quant, block) in
-            input.chunks_exact(Q4_0_BLOCK_BYTES).zip(panel.chunks_exact_mut(weight_block_bytes(r)))
-        {
-            block[row * 2..][..2].copy_from_slice(&quant[..2]);
+        for (b, quant) in input.chunks_exact(Q4_0_BLOCK_BYTES).enumerate() {
+            let (scales, codes) = block_at(format, blocks, b);
+            panel[scales + row * 2..][..2].copy_from_slice(&quant[..2]);
             // ggml order: the low halves are the first 16 values, the high halves the others.
             for (ix, byte) in quant[2..].iter().enumerate() {
                 for (k, code) in [(ix, byte & 0xf), (ix + BLOCK / 2, byte >> 4)] {
                     let (at, high) = code_at(r, row, k);
-                    block[at] |= if high { code << 4 } else { code };
+                    panel[codes + at] |= if high { code << 4 } else { code };
                 }
             }
         }
@@ -74,19 +84,24 @@ pub(super) fn pack_weights(
 
 /// The row `mn` of packed weights, as numbers.
 pub(super) fn extract_row(
-    r: usize,
+    format: &PackedBlockQuantFormat,
     value: &EagerPackedInput,
     mn: usize,
     mut write: impl FnMut(usize, f32),
 ) -> TractResult<()> {
     ensure!(value.fact.k % BLOCK == 0 && mn < value.mn);
+    let r = format.r;
     let row = mn % r;
     let panel = &value.packed[mn / r * value.panel_bytes..][..value.panel_bytes];
-    for (b, block) in panel.chunks_exact(weight_block_bytes(r)).enumerate() {
-        let scale = f16::from_le_bytes([block[row * 2], block[row * 2 + 1]]).to_f32();
+    let blocks = value.fact.k / BLOCK;
+    for b in 0..blocks {
+        let (scales, codes) = block_at(format, blocks, b);
+        let scale = &panel[scales + row * 2..][..2];
+        let scale = f16::from_le_bytes([scale[0], scale[1]]).to_f32();
+        let codes = &panel[codes..];
         for k in 0..BLOCK {
             let (at, high) = code_at(r, row, k);
-            let code = if high { block[at] >> 4 } else { block[at] & 0xf };
+            let code = if high { codes[at] >> 4 } else { codes[at] & 0xf };
             write(b * BLOCK + k, (code as i32 - 8) as f32 * scale);
         }
     }
@@ -99,22 +114,82 @@ pub const fn activation_block_bytes(r: usize) -> usize {
     r * (4 + 4 + BLOCK)
 }
 
+/// Values of `k` that kernels sum before they take scales in, when they put the codes of the blocks
+/// on one scale first: that of the largest, in 8 bits. This rounds 16 times finer than the 4 bits.
+/// The activations of a chunk have one scale too.
+pub const CHUNK: usize = 256;
+/// Values of `k` of a column that stay in one piece in the layout by columns.
+pub const PIECE: usize = 64;
+
+/// Bytes of the first `k` of `r` rows of weights in 8 bits by chunks: the scales in f32, then the
+/// codes.
+pub const fn weight_chunks_bytes(r: usize, k: usize) -> usize {
+    k.div_ceil(CHUNK) * r * 4 + k.next_multiple_of(PIECE) * r
+}
+
+/// Bytes of the first `k` of `r` columns of activations by chunks of `header` bytes a column, then
+/// the values.
+pub const fn activation_chunks_bytes(r: usize, header: usize, k: usize) -> usize {
+    k.div_ceil(CHUNK) * r * header + k.next_multiple_of(PIECE) * r
+}
+
+/// By columns: a scale in f32.
+pub const COLUMNS_HEADER: usize = 4;
+/// By groups of four `k`: the scale, then 128 times the sum in i32, for the zero of the codes.
+pub const GROUPS_HEADER: usize = 4 + 4;
+
+/// What weights become in 4 bits, then on one scale by chunk.
+pub(super) fn simulate_one_scale(tensor: Tensor) -> TractResult<Tensor> {
+    let dt = tensor.datum_type();
+    let k = tensor.shape()[tensor.rank() - 1];
+    ensure!(k % BLOCK == 0);
+    let mut tensor = tensor.cast_to_dt(f32::datum_type())?.into_owned();
+    for row in tensor.try_as_plain_ram_mut()?.as_slice_mut::<f32>()?.chunks_mut(k.max(1)) {
+        row.chunks_mut(CHUNK).for_each(on_one_scale);
+    }
+    Ok(tensor.cast_to_dt(dt)?.into_owned())
+}
+
+/// Puts a chunk of a row in 4 bits, then on one scale. Kernels have to round as this does.
+fn on_one_scale(chunk: &mut [f32]) {
+    let mut quant = [0; 2 + BLOCK / 2];
+    let blocks = chunk.chunks_exact(BLOCK).map(|block| {
+        Q4_0.quant_block_f32(block, &mut quant);
+        let codes: [i32; BLOCK] = std::array::from_fn(|k| {
+            let byte = quant[2 + k % (BLOCK / 2)];
+            (if k < BLOCK / 2 { byte & 0xf } else { byte >> 4 }) as i32 - 8
+        });
+        (f16::from_le_bytes([quant[0], quant[1]]).to_f32(), codes)
+    });
+    let blocks: Vec<_> = blocks.collect();
+    let max = blocks.iter().fold(0f32, |max, (scale, _)| max.max(scale.abs()));
+    let to_ratio = if max > 0. { 127. / 8. / max } else { 0. };
+    for (block, (scale, codes)) in chunk.chunks_exact_mut(BLOCK).zip(blocks) {
+        let ratio = (scale * to_ratio * 2048.).round_ties_even() as i32;
+        for (x, code) in block.iter_mut().zip(codes) {
+            // Rounded with 8 bits after the point, then without: products of 16 bits do so.
+            let code = (code * 4096 * ratio + (1 << 14)) >> 15;
+            *x = ((code + 128) >> 8) as f32 * (max * (8. / 127.));
+        }
+    }
+}
+
 /// Rounds a block to 8 bits. Returns the scale.
 ///
 /// A block with an infinity or a NaN has a NaN for scale, so that the product has one as well.
 #[inline(always)]
-fn quantize_block(values: &[f32; BLOCK], quant: &mut [i8; BLOCK]) -> f32 {
+fn quantize_block<const N: usize>(values: &[f32; N], quant: &mut [i8; N]) -> f32 {
     // The bits of positive floats are in the order of the floats, infinity and the NaNs above all.
     // Integers, for the compiler to be free to look for the maximum in several lanes.
     let max = values.iter().fold(0, |max, v| max.max(v.to_bits() & 0x7fff_ffff));
     let max = f32::from_bits(max);
     if !max.is_finite() {
-        *quant = [1; BLOCK];
+        *quant = [1; N];
         return f32::NAN;
     }
     let scale = max / 127.;
     if scale < f32::MIN_POSITIVE {
-        *quant = [0; BLOCK];
+        *quant = [0; N];
         return 0.;
     }
     let inverse = 127. / max;
@@ -126,12 +201,12 @@ fn quantize_block(values: &[f32; BLOCK], quant: &mut [i8; BLOCK]) -> f32 {
 }
 
 trait Activation: Copy {
-    unsafe fn load(src: *const Self, stride: isize, count: usize, values: &mut [f32; BLOCK]);
+    unsafe fn load(src: *const Self, stride: isize, count: usize, values: &mut [f32]);
 }
 
 impl Activation for f32 {
     #[inline(always)]
-    unsafe fn load(src: *const f32, stride: isize, count: usize, values: &mut [f32; BLOCK]) {
+    unsafe fn load(src: *const f32, stride: isize, count: usize, values: &mut [f32]) {
         unsafe {
             if stride == 1 {
                 std::ptr::copy_nonoverlapping(src, values.as_mut_ptr(), count);
@@ -147,7 +222,7 @@ impl Activation for f32 {
 
 impl Activation for f16 {
     #[inline(always)]
-    unsafe fn load(src: *const f16, stride: isize, count: usize, values: &mut [f32; BLOCK]) {
+    unsafe fn load(src: *const f16, stride: isize, count: usize, values: &mut [f32]) {
         use tract_data::half::slice::HalfFloatSliceExt;
         unsafe {
             if stride == 1 {
@@ -197,10 +272,6 @@ unsafe fn pack_activations<T: Activation>(
                     let sum: i32 = quant.iter().map(|q| *q as i32).sum();
                     (dst as *mut f32).add(col).write(scale);
                     (dst as *mut i32).add(r + col).write(8 * sum);
-                    if format.by_columns {
-                        (dst.add(r * 8) as *mut [i8; BLOCK]).add(col).write(quant);
-                        continue;
-                    }
                     let groups = dst.add(r * 8) as *mut [i8; GROUP];
                     for (g, group) in quant.as_chunks::<GROUP>().0.iter().enumerate() {
                         groups.add(g * r + col).write(*group);
@@ -209,6 +280,63 @@ unsafe fn pack_activations<T: Activation>(
             }
         }
     }
+}
+
+/// The same by chunks.
+#[inline(always)]
+unsafe fn pack_chunks<T: Activation>(
+    src: &Source<T>,
+    format: &PackedQ8Activations,
+    panels: Range<usize>,
+    dst: *mut u8,
+) {
+    let (r, header) = (format.r, format.header());
+    let mut values = [0f32; CHUNK];
+    let mut quant = [0i8; CHUNK];
+    for panel in panels.clone() {
+        let dst =
+            unsafe { dst.add((panel - panels.start) * activation_chunks_bytes(r, header, src.k)) };
+        for k0 in (0..src.k).step_by(CHUNK) {
+            let count = CHUNK.min(src.k - k0);
+            for col in 0..r.min(src.mn - panel * r) {
+                unsafe {
+                    let dst = dst.add(activation_chunks_bytes(r, header, k0));
+                    let ptr = src
+                        .ptr
+                        .offset(k0 as isize * src.k_stride)
+                        .offset((panel * r + col) as isize * src.mn_stride);
+                    T::load(ptr, src.k_stride, count, &mut values);
+                    let scale = quantize_block(&values, &mut quant);
+                    (dst as *mut f32).add(col).write(scale);
+                    let quant = &quant[..count.next_multiple_of(PIECE)];
+                    if format.layout == Layout::ChunksByColumns {
+                        let pieces = dst.add(r * header) as *mut [i8; PIECE];
+                        for (ix, piece) in quant.as_chunks::<PIECE>().0.iter().enumerate() {
+                            pieces.add(ix * r + col).write(*piece);
+                        }
+                    } else {
+                        let sum: i32 = quant.iter().map(|q| *q as i32).sum();
+                        (dst as *mut i32).add(r + col).write(128 * sum);
+                        let groups = dst.add(r * header) as *mut [i8; GROUP];
+                        for (ix, group) in quant.as_chunks::<GROUP>().0.iter().enumerate() {
+                            groups.add(ix * r + col).write(*group);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl")]
+unsafe fn pack_chunks_avx512<T: Activation>(
+    src: &Source<T>,
+    format: &PackedQ8Activations,
+    panels: Range<usize>,
+    dst: *mut u8,
+) {
+    unsafe { pack_chunks(src, format, panels, dst) }
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -222,22 +350,43 @@ unsafe fn pack_activations_avx2<T: Activation>(
     unsafe { pack_activations(src, format, panels, dst) }
 }
 
-/// Activations, in `dt`, rounded to 8 bits by blocks of 32 `k` of a column.
+/// How [`PackedQ8Activations`] go: groups of four `k` of all the columns side by side, or pieces of
+/// a column.
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+pub enum Layout {
+    BlocksByGroups,
+    ChunksByGroups,
+    ChunksByColumns,
+}
+
+/// Activations, in `dt`, rounded to 8 bits by blocks of 32 `k` of a column, or by chunks.
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
 pub struct PackedQ8Activations {
     pub dt: DatumType,
     pub r: usize,
-    /// Each column of a block in one piece, instead of the groups of all of them side by side.
-    pub by_columns: bool,
+    pub layout: Layout,
 }
 
 impl PackedQ8Activations {
-    pub fn new(dt: DatumType, r: usize) -> Self {
-        PackedQ8Activations { dt, r, by_columns: false }
+    pub fn new(dt: DatumType, r: usize, layout: Layout) -> Self {
+        PackedQ8Activations { dt, r, layout }
     }
 
-    pub fn by_columns(dt: DatumType, r: usize) -> Self {
-        PackedQ8Activations { by_columns: true, ..Self::new(dt, r) }
+    fn by_chunks(&self) -> bool {
+        self.layout != Layout::BlocksByGroups
+    }
+
+    /// Bytes for a column before the values of a chunk.
+    fn header(&self) -> usize {
+        if self.layout == Layout::ChunksByColumns { COLUMNS_HEADER } else { GROUPS_HEADER }
+    }
+
+    fn panel_bytes(&self, k: usize) -> usize {
+        if self.by_chunks() {
+            activation_chunks_bytes(self.r, self.header(), k)
+        } else {
+            k.div_ceil(BLOCK) * activation_block_bytes(self.r)
+        }
     }
 
     unsafe fn pack<T: Activation + Datum>(
@@ -247,7 +396,7 @@ impl PackedQ8Activations {
         mn_axis: usize,
         dst: &mut [u8],
     ) -> TractResult<()> {
-        let panel_bytes = t.shape()[k_axis].div_ceil(BLOCK) * activation_block_bytes(self.r);
+        let panel_bytes = self.panel_bytes(t.shape()[k_axis]);
         let elements = t.shape()[k_axis] * t.shape()[mn_axis];
         crate::multithread::par_chunks_mut(dst, panel_bytes, elements, |first, dst| unsafe {
             let src = Source {
@@ -259,6 +408,15 @@ impl PackedQ8Activations {
             };
             let panels = first..first + dst.len() / panel_bytes;
             let dst = dst.as_mut_ptr();
+            if self.by_chunks() {
+                #[cfg(target_arch = "x86_64")]
+                if is_x86_feature_detected!("avx512bw") && is_x86_feature_detected!("avx512vl") {
+                    pack_chunks_avx512(&src, self, panels, dst);
+                    return Ok(());
+                }
+                pack_chunks(&src, self, panels, dst);
+                return Ok(());
+            }
             #[cfg(target_arch = "x86_64")]
             if is_x86_feature_detected!("avx2")
                 && is_x86_feature_detected!("fma")
@@ -275,8 +433,7 @@ impl PackedQ8Activations {
 
 impl Display for PackedQ8Activations {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let order = if self.by_columns { ",columns" } else { "" };
-        write!(f, "PackedQ8Activations[{:?},{}{order}]", self.dt, self.r)
+        write!(f, "PackedQ8Activations[{:?},{},{:?}]", self.dt, self.r, self.layout)
     }
 }
 
@@ -294,7 +451,7 @@ impl MMMInputFormat for PackedQ8Activations {
     ) -> TractResult<Box<dyn MMMInputValue>> {
         ensure!(t.datum_type() == self.dt);
         let (k, mn) = (t.shape()[k_axis], t.shape()[mn_axis]);
-        let panel_bytes = k.div_ceil(BLOCK) * activation_block_bytes(self.r);
+        let panel_bytes = self.panel_bytes(k);
         let panels = mn.div_ceil(self.r);
         let mut blob = unsafe { Blob::new_for_size_and_align(panels * panel_bytes, 64) };
         if mn % self.r != 0 {
@@ -328,11 +485,17 @@ impl MMMInputFormat for PackedQ8Activations {
         let (k, mn) = (tensor.shape()[0], tensor.shape()[1]);
         let mut plain = tensor.try_as_plain_ram_mut()?;
         let slice = plain.as_slice_mut::<f32>()?;
-        for (col, k0) in (0..mn).cartesian_product((0..k).step_by(BLOCK)) {
-            let values: [f32; BLOCK] = std::array::from_fn(|i| slice[(k0 + i) * mn + col]);
-            let mut quant = [0; BLOCK];
+        let step = if self.by_chunks() { CHUNK } else { BLOCK };
+        for (col, k0) in (0..mn).cartesian_product((0..k).step_by(step)) {
+            let count = step.min(k - k0);
+            // Zeros after the last ones change nothing to the scale.
+            let mut values = [0f32; CHUNK];
+            for (i, v) in values[..count].iter_mut().enumerate() {
+                *v = slice[(k0 + i) * mn + col];
+            }
+            let mut quant = [0; CHUNK];
             let scale = quantize_block(&values, &mut quant);
-            for (i, q) in quant.iter().enumerate() {
+            for (i, q) in quant[..count].iter().enumerate() {
                 slice[(k0 + i) * mn + col] = *q as f32 * scale;
             }
         }
@@ -348,7 +511,12 @@ impl MMMInputFormat for PackedQ8Activations {
     }
 
     fn mem_size(&self, k: TDim, mn: TDim) -> TDim {
-        k.divceil(BLOCK) * mn.divceil(self.r) * activation_block_bytes(self.r)
+        let k = if self.by_chunks() {
+            k.clone().divceil(CHUNK) * self.r * self.header() + k.divceil(PIECE) * PIECE * self.r
+        } else {
+            k.divceil(BLOCK) * activation_block_bytes(self.r)
+        };
+        k * mn.divceil(self.r)
     }
 
     fn extract_at_mn_f16(&self, _: &EagerPackedInput, _: usize, _: &mut [f16]) -> TractResult<()> {
@@ -370,7 +538,16 @@ pub fn with_packings<const MR: usize, const NR: usize>(
     dt: DatumType,
 ) -> crate::mmm::DynKernel<MR, NR, f32> {
     let weights = PackedBlockQuantFormat::by_groups(&Q4_0, MR);
-    with_weights(k, weights, PackedQ8Activations::new(dt, NR))
+    with_weights(k, weights, PackedQ8Activations::new(dt, NR, Layout::BlocksByGroups))
+}
+
+/// The same, for a kernel that puts the codes of a chunk on one scale.
+pub fn with_chunks<const MR: usize, const NR: usize>(
+    k: crate::mmm::DynKernel<MR, NR, f32>,
+    dt: DatumType,
+) -> crate::mmm::DynKernel<MR, NR, f32> {
+    let weights = PackedBlockQuantFormat::by_chunks(&Q4_0, MR);
+    with_weights(k, weights, PackedQ8Activations::new(dt, NR, Layout::ChunksByGroups))
 }
 
 /// Declares one of them on a kernel that is not picked unless asked for.
@@ -435,7 +612,7 @@ mod test {
         let (mn, k) = (83, 2048 + 7);
         let values = (0..mn * k).map(|i| ((i * 37) % 1013) as f32 - 500.).collect_vec();
         let input = Tensor::from_shape(&[mn, k], &values)?;
-        let format = PackedQ8Activations::new(f32::datum_type(), 8);
+        let format = PackedQ8Activations::new(f32::datum_type(), 8, Layout::BlocksByGroups);
         let pack = |executor| {
             multithread_tract_scope(executor, || format.prepare_one(&input, 1, 0))
                 .map(|p| p.downcast_ref::<EagerPackedInput>().unwrap().packed.as_bytes().to_vec())
@@ -454,20 +631,24 @@ mod test {
 
     #[test]
     fn weights_are_read_back() -> TractResult<()> {
-        let (m, k) = (21, 96);
+        let (m, k) = (21, CHUNK + 96);
         let values = (0..m * k).map(|i| ((i * 37) % 101) as f32 - 50.).collect_vec();
         let quant = Q4_0.quant_f32(&values)?;
         let expected = Q4_0.dequant_f32(&quant)?;
         let expected = expected.try_as_plain_ram()?.as_slice::<f32>()?;
-        let format = PackedBlockQuantFormat::by_groups(&Q4_0, 16);
-        let packed = format.pack(&quant, k)?;
-        for mn in 0..m {
-            let mut row = vec![0f32; k];
-            format.extract_at_mn_f32(&packed, mn, &mut row)?;
-            assert_eq!(row, expected[mn * k..][..k]);
-            let mut row = vec![f16::ZERO; k];
-            format.extract_at_mn_f16(&packed, mn, &mut row)?;
-            assert_eq!(row[7], f16::from_f32(expected[mn * k + 7]));
+        for format in [
+            PackedBlockQuantFormat::by_groups(&Q4_0, 16),
+            PackedBlockQuantFormat::by_chunks(&Q4_0, 16),
+        ] {
+            let packed = format.pack(&quant, k)?;
+            for mn in 0..m {
+                let mut row = vec![0f32; k];
+                format.extract_at_mn_f32(&packed, mn, &mut row)?;
+                assert_eq!(row, expected[mn * k..][..k]);
+                let mut row = vec![f16::ZERO; k];
+                format.extract_at_mn_f16(&packed, mn, &mut row)?;
+                assert_eq!(row[7], f16::from_f32(expected[mn * k + 7]));
+            }
         }
         Ok(())
     }
