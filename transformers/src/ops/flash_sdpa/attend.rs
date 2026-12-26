@@ -138,21 +138,37 @@ unsafe fn softmax<V: Vector>(scores: &mut [f32], scale: f32) {
     }
 }
 
+/// Whether a mask hides a position. The smallest f16 is how a model in f16 does.
+#[inline(always)]
+fn is_hidden(mask: f32) -> bool {
+    mask < -65503.
+}
+
 #[inline(always)]
 unsafe fn attend_with<V: Vector>(head: &Head, queries: &[f32], sight: &Sight, out: &mut [f32]) {
     let Head { keys, values, dim, len, scale } = *head;
     let mut scores = vec![0f32; QUERIES.min(queries.len() / dim) * len];
+    // How many positions a query has to go through: nothing is visible past them. A mask that
+    // hides what comes after each token, as those of language models do, saves half of a prompt.
     let seen = |query: usize| match sight {
         Sight::UpTo(first) => (first + query as isize).clamp(0, len as isize) as usize,
-        _ => len,
+        Sight::Mask(mask) => {
+            let mask = &mask[query * len..][..len];
+            len - mask.iter().rev().take_while(|mask| is_hidden(**mask)).count()
+        }
+        Sight::All => len,
     };
     let groups = queries.chunks(QUERIES * dim).zip(out.chunks_mut(QUERIES * dim));
     for (group, (queries, out)) in groups.enumerate() {
         let first = group * QUERIES;
+        let mut ends = [0; QUERIES];
+        for (ix, end) in ends[..queries.len() / dim].iter_mut().enumerate() {
+            *end = seen(first + ix);
+        }
         out.fill(0.);
         for start in (0..len).step_by(POSITIONS) {
             for (ix, query) in queries.chunks_exact(dim).enumerate() {
-                let end = (start + POSITIONS).min(seen(first + ix));
+                let end = (start + POSITIONS).min(ends[ix]);
                 let scores = &mut scores[ix * len..][..len];
                 for at in (start..end).step_by(4) {
                     // Past the end, the last one again.
@@ -165,13 +181,12 @@ unsafe fn attend_with<V: Vector>(head: &Head, queries: &[f32], sight: &Sight, ou
             }
         }
         for ix in 0..queries.len() / dim {
-            let scores = &mut scores[ix * len..][..seen(first + ix)];
+            let scores = &mut scores[ix * len..][..ends[ix]];
             let mut scale = scale;
             if let Sight::Mask(mask) = sight {
                 for (score, mask) in scores.iter_mut().zip(&mask[(first + ix) * len..]) {
-                    // The smallest f16 is how a model in f16 hides a position.
-                    let hidden = *mask < -65503.;
-                    *score = if hidden { f32::NEG_INFINITY } else { *score * scale + mask };
+                    *score =
+                        if is_hidden(*mask) { f32::NEG_INFINITY } else { *score * scale + mask };
                 }
                 scale = 1.;
             }
@@ -179,7 +194,7 @@ unsafe fn attend_with<V: Vector>(head: &Head, queries: &[f32], sight: &Sight, ou
         }
         for start in (0..len).step_by(POSITIONS) {
             for (ix, out) in out.chunks_exact_mut(dim).enumerate() {
-                let end = (start + POSITIONS).min(seen(first + ix));
+                let end = (start + POSITIONS).min(ends[ix]);
                 let scores = &scores[ix * len..][..len];
                 for at in (start..end).step_by(4) {
                     let p = |n: usize| if at + n < end { scores[at + n] } else { 0. };
@@ -265,9 +280,22 @@ mod tests {
                     _ => *x,
                 })
                 .collect();
+            // The end of the rows hidden, less and less of it, then more again.
+            let ends: Vec<f32> = (0..count)
+                .flat_map(|q| {
+                    let end = (q * 13 + len / 2) % (len + 1);
+                    (0..len).map(move |k| if k < end { 0.25 } else { f32::NEG_INFINITY })
+                })
+                .collect();
             let head = Head { keys: &keys, values: &values, dim, len, scale: 0.7 };
             let last = len as isize - count as isize;
-            for sight in [Sight::All, Sight::UpTo(last + 1), Sight::UpTo(-1), Sight::Mask(&mask)] {
+            for sight in [
+                Sight::All,
+                Sight::UpTo(last + 1),
+                Sight::UpTo(-1),
+                Sight::Mask(&mask),
+                Sight::Mask(&ends),
+            ] {
                 let expected: Vec<f32> = (0..count)
                     .flat_map(|q| {
                         let weights: Vec<f64> = (0..len)
