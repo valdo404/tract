@@ -67,7 +67,24 @@ fn block_quant_vec_vs_mat(
         })
         .max_by_key(|it| (it.0.preference(), it.0.nr() * it.0.mr(), it.0.nr()))?;
     let packing = clone_box(left_packing(mat).merge_with(left)?);
+    // A kernel that has the weights extracted does it for a few columns as for many: leave those
+    // to one that reads them as they are, if there is one.
+    let few = all.iter().filter(|it| {
+        mat.2.is_some()
+            && it.2.is_none()
+            && it.0.arch().is_some()
+            && (2..mat.0.nr()).contains(&it.0.nr())
+            && left_packing(it).merge_with(&*packing).is_some()
+    });
+    let few = few.max_by_key(|it| (it.0.preference(), it.0.nr()));
+    let few = few.map(|few| (few.0.clone(), few.1, few.2.clone()));
     let mat = (mat.0.clone(), mat.1, mat.2.clone());
+    if let Some(few) = few {
+        // Full, it is no faster than extracting: 4 columns of Q4_0 take 43 ms by VNNI and 60 by
+        // AMX in a model of 1.7 billion weights, 6 take 56 and 82, 8 take 90 and 75.
+        let picker = ModePicker::VecVsFewVsMat { few: few.0.nr() * 3 / 4 };
+        return Some((picker, packing, vec![gemv, few, mat]));
+    }
     Some((ModePicker::VecVsMat, packing, vec![gemv, mat]))
 }
 
@@ -491,9 +508,20 @@ mod ggml_weights {
                 model.nodes().iter().find_map(|n| n.op_as::<OptMatMul>()).context("OptMatMul")?;
             let names = mm.mmm.iter().map(|m| m.name().to_string()).collect::<Vec<_>>();
             ensure!(names.iter().all(|n| is_int8(n) == on), "{on}: {names:?}");
-            ensure!(!on || mm.mmm.iter().map(|m| m.nr() == 1).eq([true, false]), "{names:?}");
+            let columns = mm.mmm.iter().map(|m| m.nr()).collect::<Vec<_>>();
+            ensure!(!on || columns[0] == 1 && columns.is_sorted_by(|a, b| a < b), "{names:?}");
+            // One column, all that a tile of the last kernel holds, and as few as can be between.
+            for (n, wanted) in [(1, 0), (2, 1), (33, columns.len() - 1)] {
+                let ix = mm.mode_picker.pick(n)?;
+                ensure!(!on || ix == wanted, "{n} columns by {names:?}: {ix}");
+            }
+            // Never more columns than the kernel for a few has.
+            if on && columns.len() == 3 {
+                let few = (1..99).filter(|n| mm.mode_picker.pick(*n).unwrap() == 1).max();
+                ensure!(few.is_some_and(|few| few <= columns[1]), "{few:?} columns by {names:?}");
+            }
             let model = model.into_runnable()?;
-            for m in [1, 3, 17] {
+            for m in [1, 2, 3, 8, 9, 17, 35] {
                 let x: Vec<f32> = (0..m * k).map(|i| ((i * 7 % 23) as f32 - 11.0) / 11.0).collect();
                 let x = tensor1(&x).into_shape(&[m, k])?;
                 let reference = matmul(m, k, Q4_0.dequant_f32(&q)?.into_shape(&[1, n, k])?, None)?
