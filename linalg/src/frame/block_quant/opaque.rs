@@ -49,13 +49,14 @@ pub fn ggml_extractors(
         .cartesian_product(ggml_formats())
         .filter(|(to, bq)| {
             !declared.iter().any(|pe| {
-                pe.to == **to && pe.from.precursor() == WeightType::BlockQuant(clone_box(*bq))
+                (*pe.to).dyn_eq(*to)
+                    && pe.from.precursor() == WeightType::BlockQuant(clone_box(*bq))
             })
         })
         .map(|(to, bq)| PanelExtractor {
             name: format!("{bq}_to_{to:?}"),
             from: Box::new(PackedBlockQuantFormat::new(bq, to.r, 0, false)),
-            to: to.clone(),
+            to: Box::new(to.clone()),
             kernel: PanelExtractKernel::BlockQuant,
             built: true,
             isa: crate::isa::IsaReq::ANY,
@@ -437,7 +438,7 @@ mod tests {
         let Some(shadowed) = portable.first() else { return };
         let declared = PanelExtractor {
             name: "dedicated".into(),
-            from: Box::new(PackedBlockQuantFormat::new(&Q8_0, shadowed.to.r, 16, true)),
+            from: Box::new(PackedBlockQuantFormat::new(&Q8_0, shadowed.to.r(), 16, true)),
             to: shadowed.to.clone(),
             kernel: PanelExtractKernel::Native(dedicated),
             built: true,
